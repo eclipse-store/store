@@ -1469,6 +1469,14 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
         // Test-only seam: run by every rebuild worker before each insert. No-op in prod.
         transient volatile Runnable rebuildWorkerTestHook;
 
+        // Scratch vector per thread for rebuild inserts and PQ encoding. Both consume the vector before the
+        // next read on that thread, so one array per worker replaces one array per node. The rebuild workers
+        // come from a pool created per rebuild call (see ParallelGraphInsertion), so their buffers live for
+        // that one rebuild only; only the thread that starts a rebuild keeps its buffer between rebuilds,
+        // which is why rebuildVectorBuffer() re-checks its length against the vector file on every call.
+        // Repair keeps using the allocating read: it holds the vectors of all orphans until it re-inserts them.
+        private transient ThreadLocal<float[]> rebuildVectorBuffer;
+
         // Test-only seam: handed the code store once a rebuild or PQ replay has encoded every code,
         // before its first graph insert. No-op in prod.
         transient volatile Consumer<MutablePQVectors> rebuildCodesEncodedTestHook;
@@ -2304,17 +2312,47 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
          * Inserts the node of {@code ordinal} into {@code target} with its vector from the file. Called
          * by rebuild workers while the caller holds the parent monitor, so the vector cannot change or
          * disappear meanwhile; it is skipped should it have none.
+         * <p>
+         * The vector wraps this thread's reused scratch array (see {@link #readIntoScratch}), so it is
+         * valid only for the duration of this call: {@code GraphIndexBuilder.addGraphNode} must consume
+         * it synchronously and must not use it after it returns. That holds for jVector 4.0.2 and must be
+         * rechecked on every jVector upgrade; {@code ReusedScratchVectorTest} guards it, because a future
+         * jVector that kept the vector would silently insert wrong edges instead of failing.
          */
         private void insertFromFile(
             final GraphIndexBuilder target ,
             final int               ordinal
         )
         {
-            final VectorFloat<?> vector = this.vectorOf(ordinal);
+            final VectorFloat<?> vector = this.readIntoScratch(ordinal, this.rebuildVectorBuffer());
             if(vector != null)
             {
                 target.addGraphNode(ordinal, vector);
             }
+        }
+
+        private float[] rebuildVectorBuffer()
+        {
+            ThreadLocal<float[]> buffer = this.rebuildVectorBuffer;
+            if(buffer == null)
+            {
+                // Sized when each thread first reads, from the vector file: it is the file's dimension
+                // that readIntoScratch copies, not necessarily the configured one.
+                buffer = ThreadLocal.withInitial(() -> new float[this.vectorFile.dimension()]);
+                this.rebuildVectorBuffer = buffer;
+            }
+            final int dimension = this.vectorFile.dimension();
+            float[]   scratch   = buffer.get();
+            if(scratch.length != dimension)
+            {
+                // Only the thread that starts a rebuild keeps its buffer between rebuilds, and a later
+                // rebuild may run against a vector file of another dimension (e.g. after the index was
+                // relocated under another configuration): a stale buffer would read out of bounds, or
+                // wrap into a vector of the wrong length.
+                scratch = new float[dimension];
+                buffer.set(scratch);
+            }
+            return scratch;
         }
 
         /**
@@ -2324,6 +2362,23 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
         {
             final float[] vector = this.vectorFile.read(ordinal);
             return vector == null ? null : this.vectorTypeSupport.createFloatVector(vector);
+        }
+
+        /**
+         * Reads the vector of {@code ordinal} into the scratch {@code buffer} and returns a vector wrapping
+         * it, or returns {@code null} if it has none. Unlike {@link #vectorOf(int)}, the returned vector
+         * shares {@code buffer}: it is valid only until the next read into the same buffer on this thread,
+         * and the caller must fully consume it before then. Only the rebuild's own consumers may call
+         * this, and only because they use the vector synchronously within the call and never retain it:
+         * {@code GraphIndexBuilder.addGraphNode} in {@link #insertFromFile} and
+         * {@code MutablePQVectors.encodeAndSet} in {@link #encodeRebuildCodes}. That must be rechecked on
+         * every jVector upgrade; {@code ReusedScratchVectorTest} guards it.
+         */
+        private VectorFloat<?> readIntoScratch(final int ordinal, final float[] buffer)
+        {
+            return this.vectorFile.read(ordinal, buffer, 0)
+                ? this.vectorTypeSupport.createFloatVector(buffer)
+                : null;
         }
 
         private void logPqSwitchAbandoned(final String stage)
@@ -2339,6 +2394,12 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
          * <p>
          * The highest ordinal is encoded first, on this thread, so the code store allocates its whole
          * chunk table before the workers start and never grows while they write.
+         * <p>
+         * Vectors come from each thread's reused scratch array (see {@link #readIntoScratch}), so the
+         * contract of that method applies here: {@code MutablePQVectors.encodeAndSet} must consume the
+         * vector synchronously and must not use it after it returns. That holds for jVector 4.0.2 and
+         * must be rechecked on every jVector upgrade; {@code ReusedScratchVectorTest} guards it, because
+         * a future jVector that kept the vector would silently write wrong PQ codes instead of failing.
          *
          * @param codes        the code store to fill
          * @param nodes        the rebuild's nodes
@@ -2354,7 +2415,7 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
             if(nodes.count() > 0)
             {
                 final int highest = nodes.ordinals()[nodes.count() - 1];
-                codes.encodeAndSet(highest, this.vectorOf(highest));
+                codes.encodeAndSet(highest, this.readIntoScratch(highest, this.rebuildVectorBuffer()));
             }
             ParallelGraphInsertion.forEach(
                 nodes.count(),
@@ -2365,7 +2426,7 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
                         return;
                     }
                     final int            ordinal = nodes.ordinals()[index];
-                    final VectorFloat<?> vector  = this.vectorOf(ordinal);
+                    final VectorFloat<?> vector  = this.readIntoScratch(ordinal, this.rebuildVectorBuffer());
                     if(vector != null)
                     {
                         codes.encodeAndSet(ordinal, vector);
