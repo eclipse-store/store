@@ -256,6 +256,9 @@ implements BitmapIndex.TopLevel<E, KS>
 		}
 		finally
 		{
+			// the sub indices are stored only via the composite's children flag; marked in any case,
+			// as a sub index that throws may follow sub indices that already changed.
+			this.markStateChangeChildren();
 			this.clearCarrier();
 		}
 	}
@@ -583,41 +586,48 @@ implements BitmapIndex.TopLevel<E, KS>
 		// Ensure sub-indices array is large enough for newKeys
 		this.ensureSubIndices(newKeys);
 
-		// Iterate all sub-indices and handle each position based on old/new key presence
-		for(int i = 0; i < this.subIndices.length; i++)
+		try
 		{
-			// Check if old/new keys are empty at this sub-index position
-			// This guard is critical: when oldKeys is shorter than subIndices (e.g. NULL() = Object[1]
-			// vs decomposed Instant = Object[6]), positions beyond oldKeys.length must be treated as
-			// "new additions" not "changes" to avoid ArrayIndexOutOfBoundsException. Absent oldKeys are
-			// the same case for every position: #isEmpty reads the keys, so it may not be passed null.
-			final boolean oldEmpty = oldKeys == null || this.isEmpty(oldKeys, i);
-			final boolean newEmpty = this.isEmpty(newKeys, i);
+			// Iterate all sub-indices and handle each position based on old/new key presence
+			for(int i = 0; i < this.subIndices.length; i++)
+			{
+				// Check if old/new keys are empty at this sub-index position
+				// This guard is critical: when oldKeys is shorter than subIndices (e.g. NULL() = Object[1]
+				// vs decomposed Instant = Object[6]), positions beyond oldKeys.length must be treated as
+				// "new additions" not "changes" to avoid ArrayIndexOutOfBoundsException. Absent oldKeys are
+				// the same case for every position: #isEmpty reads the keys, so it may not be passed null.
+				final boolean oldEmpty = oldKeys == null || this.isEmpty(oldKeys, i);
+				final boolean newEmpty = this.isEmpty(newKeys, i);
 
-			if(oldEmpty && newEmpty)
-			{
-				// Both empty: nothing to do
-				continue;
-			}
+				if(oldEmpty && newEmpty)
+				{
+					// Both empty: nothing to do
+					continue;
+				}
 
-			final Sub<E, KS, K> subIndex = this.subIndices[i];
-			if(oldEmpty)
-			{
-				// Old key didn't exist at this position: ADD
-				subIndex.internalAddToEntry(entityId, newKeys);
-			}
-			else if(newEmpty)
-			{
-				// New key no longer relevant: REMOVE
-				subIndex.internalRemove(entityId, oldKeys);
-			}
-			else
-			{
-				// Both exist: HANDLE CHANGE
-				subIndex.internalHandleChanged(oldKeys, entityId, newKeys);
+				final Sub<E, KS, K> subIndex = this.subIndices[i];
+				if(oldEmpty)
+				{
+					// Old key didn't exist at this position: ADD
+					subIndex.internalAddToEntry(entityId, newKeys);
+				}
+				else if(newEmpty)
+				{
+					// New key no longer relevant: REMOVE
+					subIndex.internalRemove(entityId, oldKeys);
+				}
+				else
+				{
+					// Both exist: HANDLE CHANGE
+					subIndex.internalHandleChanged(oldKeys, entityId, newKeys);
+				}
 			}
 		}
-		this.markStateChangeChildren();
+		finally
+		{
+			// marked in any case: a sub index that throws may follow sub indices that already changed.
+			this.markStateChangeChildren();
+		}
 	}
 	
 	public static <E, KS, K> Sub<E,KS, K>[] createSubIndicesArray(final int arrayLength)

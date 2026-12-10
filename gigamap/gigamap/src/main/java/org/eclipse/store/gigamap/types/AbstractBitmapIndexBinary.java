@@ -445,6 +445,8 @@ public abstract class AbstractBitmapIndexBinary<E, I> extends BitmapIndex.Abstra
 	{
 		this.entries = BitmapEntry.createEntriesArray(0);
 		this.updateCachedEntriesLength();
+		// the array was replaced: only an instance change makes the store write it
+		this.markStateChangeInstance();
 		this.markStateChangeChildren();
 	}
 	
