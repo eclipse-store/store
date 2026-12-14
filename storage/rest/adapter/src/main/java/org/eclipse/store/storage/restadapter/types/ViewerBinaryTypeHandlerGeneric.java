@@ -77,13 +77,13 @@ public class ViewerBinaryTypeHandlerGeneric implements PersistenceTypeHandler<Bi
 	@Override
 	public long membersPersistedLengthMinimum()
 	{
-		throw new UnsupportedOperationException();
+		return this.persitenceTypeDefinition.membersPersistedLengthMinimum();
 	}
 
 	@Override
 	public long membersPersistedLengthMaximum()
 	{
-		throw new UnsupportedOperationException();
+		return this.persitenceTypeDefinition.membersPersistedLengthMaximum();
 	}
 
 	@Override

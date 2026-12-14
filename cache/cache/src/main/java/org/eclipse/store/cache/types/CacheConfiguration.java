@@ -46,6 +46,7 @@ import org.eclipse.serializer.chars.XChars;
 import org.eclipse.serializer.configuration.types.Configuration;
 import org.eclipse.serializer.configuration.types.ConfigurationLoader;
 import org.eclipse.serializer.configuration.types.ConfigurationParserIni;
+import org.eclipse.serializer.persistence.types.PersistenceSizedArrayLengthController;
 import org.eclipse.store.storage.types.StorageManager;
 
 
@@ -1234,7 +1235,7 @@ public interface CacheConfiguration<K, V> extends CompleteConfiguration<K, V>
 
 				final SerializerFoundation<?> serializerFoundation = coalesce(
 					this.serializerFoundation,
-					SerializerFoundation.New()
+					DefaultSerializerFoundation()
 				);
 
 				return new CacheConfiguration.Default<>(this.keyType,
@@ -1276,6 +1277,17 @@ public interface CacheConfiguration<K, V> extends CompleteConfiguration<K, V>
 	}
 
 	/**
+	 * @return the default {@link SerializerFoundation} used to copy values for store-by-value caching.
+	 *         It keeps the capacities of the copied objects (e.g. a {@code LimitList}'s limit).
+	 */
+	public static SerializerFoundation<?> DefaultSerializerFoundation()
+	{
+		return SerializerFoundation.New()
+			.setSizedArrayLengthController(PersistenceSizedArrayLengthController.Unrestricted())
+		;
+	}
+
+	/**
 	 * Creates a new {@link CacheConfiguration} based on a {@link javax.cache.configuration.Configuration}.
 	 * 
 	 * @param <K> the key type
@@ -1313,7 +1325,7 @@ public interface CacheConfiguration<K, V> extends CompleteConfiguration<K, V>
 			else
 			{
 				evictionManagerFactory = DefaultEvictionManagerFactory();
-				serializerFoundation   = SerializerFoundation.New();
+				serializerFoundation   = DefaultSerializerFoundation();
 			}
 
 			return new Default<>(
@@ -1346,7 +1358,7 @@ public interface CacheConfiguration<K, V> extends CompleteConfiguration<K, V>
 			other.isStoreByValue(),
 			false,
 			false,
-			SerializerFoundation.New());
+			DefaultSerializerFoundation());
 	}
 
 	public static class Default<K, V> extends MutableConfiguration<K, V> implements CacheConfiguration<K, V>
