@@ -233,6 +233,8 @@ for (Product product : productImport)
 luceneIndex.commit();
 ----
 
+NOTE: If the GigaMap is part of a storage, store it instead of committing the index: a store commits the index too, and a commit the storage has not received is undone by a rebuild after a restart (see xref:indexing/lucene/configuration.adoc#_consistency_with_the_storage[Consistency with the Storage]).
+
 == Custom Analyzers
 
 Create custom analyzers for specialized text processing by subclassing `AnalyzerCreator` and overriding `createAnalyzer()`.

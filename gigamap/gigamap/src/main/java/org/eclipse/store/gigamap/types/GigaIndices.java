@@ -112,11 +112,13 @@ public interface GigaIndices<E> extends GigaMap.Component<E>
 	 * Removes the index group of the given category from this {@link GigaMap}, dropping the whole
 	 * group and its data.
 	 * <p>
-	 * If the group implements {@link java.io.Closeable} (e.g. the Lucene full-text index), it is
-	 * closed first to release native resources such as file locks, readers and writers. Index data
-	 * held inside the object graph is reclaimed by the storage's garbage collection on the next
-	 * housekeeping cycle after the surrounding {@link GigaMap} is stored; index artifacts kept in an
-	 * external, application-managed directory on the file system are <b>not</b> deleted.
+	 * The group is released first ({@link IndexGroup.Internal#internalDispose(boolean)}), which closes a
+	 * {@link java.io.Closeable} group (e.g. the Lucene full-text index) to release native resources such as
+	 * file locks, readers and writers. A removed Lucene index stays unusable: a reference kept to it fails on
+	 * every search. Index data held inside the object graph is reclaimed by the storage's garbage collection
+	 * on the next housekeeping cycle after the surrounding {@link GigaMap} is stored; index artifacts kept in
+	 * an external, application-managed directory on the file system are <b>not</b> deleted, and a new index
+	 * cannot be registered on a directory that still holds such an index with documents.
 	 * <p>
 	 * The core bitmap index group cannot be removed (it hosts the unique and custom constraints);
 	 * use {@link BitmapIndices#removeIndex(String)} to remove individual bitmap indices instead.
@@ -843,19 +845,16 @@ public interface GigaIndices<E> extends GigaMap.Component<E>
 			// for the parentMap monitor, so closing under the monitor could dead-lock. Drop the group from the
 			// registry only after close() succeeds, so a failing close leaves it registered (and re-closeable)
 			// rather than detached-but-unclosed.
-			if(found instanceof Closeable)
+			try
 			{
-				try
-				{
-					((Closeable)found).close();
-				}
-				catch(final IOException e)
-				{
-					throw new RuntimeException(
-						"Failed to close index group \"" + found.getClass().getName() + "\" while removing it.",
-						e
-					);
-				}
+				found.internalDispose(true);
+			}
+			catch(final IOException e)
+			{
+				throw new RuntimeException(
+					"Failed to close index group \"" + found.getClass().getName() + "\" while removing it.",
+					e
+				);
 			}
 
 			synchronized(this.parentMap())
@@ -867,37 +866,32 @@ public interface GigaIndices<E> extends GigaMap.Component<E>
 		}
 
 		/**
-		 * Closes every {@link Closeable} index group, releasing background threads and auxiliary
+		 * Releases every index group ({@link IndexGroup.Internal#internalDispose(boolean)}), e.g. closes a
+		 * {@link Closeable} one, releasing background threads and auxiliary
 		 * resources, <b>without</b> removing the groups or mutating persistent state. Invoked when the
 		 * owning storage is shut down (see {@link GigaMap.Default#releaseOnShutdown()}). Best-effort: a
 		 * failure of one group does not prevent the others from being closed; the first failure is
 		 * rethrown (with the rest suppressed) once all groups have been attempted.
 		 * <p>
-		 * The closeable groups are collected under the {@code parentMap} monitor but closed <b>outside</b>
+		 * The groups are collected under the {@code parentMap} monitor but released <b>outside</b>
 		 * of it: a group's {@code close()} may acquire its own internal lock (e.g. a vector index's builder
 		 * write-lock) while a background task holds that lock and waits for the {@code parentMap} monitor,
 		 * so holding the monitor across {@code close()} would dead-lock.
 		 */
 		final void closeAllGroups()
 		{
-			final BulkList<Closeable> closeables = BulkList.New();
+			final BulkList<IndexGroup.Internal<E>> groups = BulkList.New();
 			synchronized(this.parentMap())
 			{
-				for(final IndexGroup.Internal<E> indexGroup : this.indexGroups)
-				{
-					if(indexGroup instanceof Closeable)
-					{
-						closeables.add((Closeable)indexGroup);
-					}
-				}
+				groups.addAll(this.indexGroups);
 			}
 
 			RuntimeException problem = null;
-			for(final Closeable closeable : closeables)
+			for(final IndexGroup.Internal<E> group : groups)
 			{
 				try
 				{
-					closeable.close();
+					group.internalDispose(false);
 				}
 				catch(final Exception e)
 				{
