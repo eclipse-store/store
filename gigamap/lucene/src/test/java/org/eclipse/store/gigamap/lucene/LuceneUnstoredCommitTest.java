@@ -16,6 +16,7 @@ package org.eclipse.store.gigamap.lucene;
 
 import static org.eclipse.store.gigamap.lucene.LuceneLifecycleFixtures.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -36,6 +37,11 @@ import java.util.function.Consumer;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryVisitor;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.FSDirectory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -394,6 +400,98 @@ class LuceneUnstoredCommitTest
 	}
 
 	@Test
+	void storeFromBeforeAReloadLeavesTheFilesUnstored() throws Exception
+	{
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			manager.setRoot(map);
+			map.add(new Doc("alpha"));
+			manager.storeRoot();
+
+			map.add(new Doc("beta"));
+			final Storer storer = manager.createStorer();
+			storer.store(map);
+			Reloader.New(manager.persistenceManager()).reloadFlat(lucene(map));
+			assertEquals(List.of("alpha"), texts(lucene(map).query("text:alpha")));
+			storer.commit();
+			map.store();
+			assertEquals("true", unstoredMark(this.luceneDir()), "the storage may hold what the reload dropped");
+		}
+	}
+
+	@Test
+	void reindexAfterAReloadRebuildsOnce() throws Exception
+	{
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(this.luceneDir()), true);
+			manager.setRoot(map);
+			map.add(new Doc("alpha"));
+			manager.storeRoot();
+			map.add(new Doc("beta"));
+			assertEquals("true", unstoredMark(this.luceneDir()), "precondition");
+
+			Reloader.New(manager.persistenceManager()).reloadFlat(lucene(map));
+			CountingPopulator.reset();
+			map.reindex();
+			assertEquals(4, CountingPopulator.CALLS.get(), "each entity once for the check and once for the rebuild");
+			assertEquals(List.of("alpha", "beta"), texts(lucene(map).query("text:alpha OR text:beta")));
+		}
+	}
+
+	@Test
+	void searchRunningDuringAReloadSeesTheRebuiltIndex() throws Exception
+	{
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc>     map   = GigaMap.New();
+			final LuceneIndex<Doc> index = register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			final Doc              alpha = new Doc("alpha");
+			manager.setRoot(map);
+			map.add(alpha);
+			manager.storeRoot();
+
+			final Query query = new ReloadingQuery(new TermQuery(new Term("text", "alpha")), () ->
+			{
+				alpha.text = "beta";
+				Reloader.New(manager.persistenceManager()).reloadFlat(index);
+			});
+			assertEquals(List.of(), texts(index.query(query)));
+		}
+	}
+
+	@Test
+	void failedStoredMarkIsNotWrittenByALaterClose() throws Exception
+	{
+		final AtomicBoolean failSync = LuceneRemovalAndShutdownTest.FailingDirectoryCreator.FAIL_SYNC;
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, new LuceneRemovalAndShutdownTest.FailingDirectoryCreator(this.luceneDir()), false);
+			manager.setRoot(map);
+			map.add(new Doc("alpha"));
+			manager.storeRoot();
+			map.add(new Doc("beta"));
+			final Storer storer = manager.createStorer();
+			storer.store(map);
+
+			failSync.set(true);
+			storer.commit();
+			assertFalse(failSync.get(), "precondition: marking the files stored failed");
+
+			lucene(map).close();
+			assertEquals("true", unstoredMark(this.luceneDir()));
+		}
+		finally
+		{
+			failSync.set(false);
+		}
+	}
+
+	@Test
 	void failedMarkAfterAnOlderStoreIsRetriedByTheNextStore() throws Exception
 	{
 		final AtomicBoolean failSync = LuceneRemovalAndShutdownTest.FailingDirectoryCreator.FAIL_SYNC;
@@ -726,6 +824,56 @@ class LuceneUnstoredCommitTest
 	///////////////////////////////////////////////////////////////////////////
 	// fixtures //
 	/////////////
+
+	/** Runs an action once, while the search runs outside the monitor, and then searches for its delegate. */
+	static final class ReloadingQuery extends Query
+	{
+		private final Query delegate;
+		private Runnable    action  ;
+
+		ReloadingQuery(final Query delegate, final Runnable action)
+		{
+			super();
+			this.delegate = delegate;
+			this.action   = action  ;
+		}
+
+		@Override
+		public Query rewrite(final IndexSearcher searcher)
+		{
+			final Runnable action = this.action;
+			this.action = null;
+			if(action != null)
+			{
+				action.run();
+			}
+			return this.delegate;
+		}
+
+		@Override
+		public String toString(final String field)
+		{
+			return this.delegate.toString(field);
+		}
+
+		@Override
+		public void visit(final QueryVisitor visitor)
+		{
+			this.delegate.visit(visitor);
+		}
+
+		@Override
+		public boolean equals(final Object obj)
+		{
+			return this == obj;
+		}
+
+		@Override
+		public int hashCode()
+		{
+			return System.identityHashCode(this);
+		}
+	}
 
 	static final class UpperCaseIndexer extends IndexerString.Abstract<Doc>
 	{

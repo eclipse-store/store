@@ -648,10 +648,12 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 
 					// this rebuilds from the map anyway, so no rebuild on open is needed, but only once it
 					// has succeeded: a failure below must leave the index checked or rebuilt on the next open
-					final boolean checkFiles = this.checkFilesOnOpen;
-					final boolean rebuild    = this.rebuildOnOpen;
-					this.checkFilesOnOpen = false;
-					this.rebuildOnOpen    = false;
+					final boolean checkFiles    = this.checkFilesOnOpen;
+					final boolean checkUnstored = this.checkUnstoredOnOpen;
+					final boolean rebuild       = this.rebuildOnOpen;
+					this.checkFilesOnOpen    = false;
+					this.checkUnstoredOnOpen = !clearFirst && checkUnstored;
+					this.rebuildOnOpen       = false;
 					try
 					{
 						this.ensureWriter();
@@ -675,6 +677,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 						this.checkFilesOnOpen = checkFiles;
 						if(this.writer == null)
 						{
+							this.checkUnstoredOnOpen = checkUnstored;
 							// The writer did not open, or opening it rebuilt the index and that rebuild failed:
 							// keep a rebuild mark the open set, or the old files would be served.
 							this.rebuildOnOpen = rebuild || this.rebuildOnOpen;
@@ -1023,13 +1026,13 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 
 		/*
 		 * The hits for the index as it is now: the passed ones if the index is still on the reader they were found
-		 * with and no write marked it stale since. Otherwise an id may now stand for an entity that does not match
+		 * with and neither a write nor a reload of the index came since. Otherwise an id may now stand for an entity that does not match
 		 * the query (changed by set() or update(), or a new one after removeAll()), so the search runs again.
 		 * Must be called while holding the this.gigaMap monitor.
 		 */
 		private Hits currentHits(final Hits hits, final int maxResults) throws IOException
 		{
-			if(this.reader == hits.reader && !this.readerStale)
+			if(this.reader == hits.reader && !this.readerStale && !this.reloadedWhileOpen)
 			{
 				return hits;
 			}
@@ -1606,8 +1609,8 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
          * Must be called while holding the {@code this.gigaMap} monitor.
          *
          * @return whether opening rebuilt the index from the map's entities, which happens once, for an
-         *         index whose directory holds no index files after a load or close(), or whose last rebuild
-         *         failed; the caller's own entity is then already indexed
+         *         index whose directory holds no index files after a load or close(), that is marked unstored
+         *         after a load, that was reloaded, or whose last rebuild failed; the caller's own entity is then already indexed
          */
         private boolean ensureWriter() throws IOException
         {
@@ -1746,8 +1749,8 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
         private boolean rebuildAfterFailure(final IndexWriter indexWriter) throws IOException
         {
             LOG.warn(
-                "Lucene index of a GigaMap with {} entities is rebuilt from the entities, because its last"
-                + " rebuild failed or it was reloaded.", this.gigaMap.size()
+                "Lucene index of a GigaMap with {} entities is rebuilt from the entities, because it was"
+                + " reloaded or its last rebuild failed.", this.gigaMap.size()
             );
             try
             {
@@ -1985,12 +1988,14 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			this.shutDown            = false;
 			this.checkUnstoredOnOpen = true;
 			this.checkFilesOnOpen    = true;
-			if(!this.usesGraphDirectory() && (this.writer != null || this.staleStore))
+			if(!this.usesGraphDirectory() && (this.writer != null || this.writeCounter > 0))
 			{
 				// Reloaded in the same run. staleStore is kept: the map may not have been reloaded with the index,
-				// so it may still be ahead of the storage.
-				this.reloadedWhileOpen = this.writer != null;
+				// so it may still be ahead of the storage. The reload counts as a stored change: a store that began
+				// before it and commits later writes a state the rebuilt index does not have, see onStorageCommit.
+				this.storedWrites      = ++this.writeCounter;
 				this.rebuildOnOpen     = true;
+				this.reloadedWhileOpen = this.writer != null;
 			}
 			this.resolveLocation();
 		}
@@ -2148,7 +2153,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
          * change came since, and all of them are committed. Otherwise the files stay marked unstored, which costs
          * a rebuild after a restart. If a newer store committed before this one, the storage is back at this
          * store's older state, and files already marked stored are marked unstored again, also after a shutdown
-         * released the index. A failure is logged, not thrown: the store itself succeeded.
+         * released the index. The same holds if the index was reloaded since this store began. A failure is logged, not thrown: the store itself succeeded.
          * <p>
          * The order of these calls is taken for the order of the storage commits. Two stores that commit at the
          * same time may be notified in the other order, and a crash between an older store's commit and this call
@@ -2170,7 +2175,6 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
                 }
                 this.storedWrites = token;
                 if(this.staleStore
-                    || this.rebuildOnOpen
                     || this.writer == null
                     || !this.committedUnstored
                     || this.writeCounter    != token
@@ -2187,6 +2191,8 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
                 }
                 catch(final IOException | RuntimeException e)
                 {
+                    // or a later commit, e.g. by close(), would still write the mark
+                    this.writer.setLiveCommitData(UNSTORED.entrySet());
                     LOG.warn(
                         "Could not mark the Lucene index of a GigaMap as stored; it is rebuilt from the entities"
                         + " after the next restart.", e
