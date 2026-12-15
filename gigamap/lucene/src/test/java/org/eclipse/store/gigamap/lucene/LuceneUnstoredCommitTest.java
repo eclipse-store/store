@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.eclipse.serializer.persistence.types.Storer;
+import org.eclipse.serializer.persistence.util.Reloader;
 import org.eclipse.store.gigamap.types.GigaMap;
 import org.eclipse.store.gigamap.types.IndexGroup;
 import org.eclipse.store.gigamap.types.IndexerString;
@@ -30,6 +31,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
@@ -346,24 +348,84 @@ class LuceneUnstoredCommitTest
 	}
 
 	@Test
+	void olderStoreCommittingLastMarksAnIndexReleasedByTheShutdown() throws Exception
+	{
+		this.assertOlderStoreCommittingLastIsRebuilt(true, map -> ((GigaMap.Default<Doc>)map).releaseOnShutdown());
+	}
+
+	@Test
+	void reloadingTheIndexKeepsItUnstoredAfterAnOlderStoreCommittedLast() throws Exception
+	{
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			storeInReversedOrder(manager, map);
+
+			// the map is not reloaded, so it still holds gamma, which the storage lacks
+			Reloader.New(manager.persistenceManager()).reloadFlat(lucene(map));
+			map.store();
+			assertEquals("true", unstoredMark(this.luceneDir()));
+		}
+	}
+
+	@Test
+	void reloadingTheIndexDiscardsItsOpenWriter() throws Exception
+	{
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc>     map   = GigaMap.New();
+			final LuceneIndex<Doc> index = register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			final Doc              alpha = new Doc("alpha");
+			manager.setRoot(map);
+			map.add(alpha);
+			manager.storeRoot();
+
+			// stands for an entity the reload changed in the map: the index does not see it
+			alpha.text = "beta";
+			Reloader.New(manager.persistenceManager()).reloadFlat(index);
+
+			assertEquals(List.of("beta"), texts(index.query("text:alpha OR text:beta")));
+			assertEquals(List.of(), texts(index.query("text:alpha")), "the old document must be gone");
+			map.store();
+			assertEquals("false", unstoredMark(this.luceneDir()), "an ordinary reload does not prevent the mark");
+			assertEquals(1, committedDocs(this.luceneDir()));
+		}
+	}
+
+	@Test
+	void failedMarkAfterAnOlderStoreIsRetriedByTheNextStore() throws Exception
+	{
+		final AtomicBoolean failSync = LuceneRemovalAndShutdownTest.FailingDirectoryCreator.FAIL_SYNC;
+		final String        failure  = LuceneRemovalAndShutdownTest.FailingDirectoryCreator.SYNC_FAILURE;
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, new LuceneRemovalAndShutdownTest.FailingDirectoryCreator(this.luceneDir()), false);
+			storeInReversedOrder(manager, map, () -> failSync.set(true));
+			assertEquals("false", unstoredMark(this.luceneDir()), "precondition: the mark failed");
+
+			failSync.set(true);
+			assertFailsWith(failure, map::store);
+			assertEquals("false", unstoredMark(this.luceneDir()), "precondition: the mark failed again");
+
+			map.store();
+			assertEquals("true", unstoredMark(this.luceneDir()));
+		}
+		finally
+		{
+			failSync.set(false);
+		}
+	}
+
+	@Test
 	void laterStoresDoNotTrustTheFilesAfterAnOlderStoreCommittedLast() throws Exception
 	{
 		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
 		{
 			final GigaMap<Doc> map = GigaMap.New();
 			register(map, DirectoryCreator.MMap(this.luceneDir()), false);
-			manager.setRoot(map);
-			map.add(new Doc("alpha"));
-			manager.storeRoot();
-
-			map.add(new Doc("beta"));
-			final Storer older = manager.createStorer();
-			older.store(map);
-			map.add(new Doc("gamma"));
-			final Storer newer = manager.createStorer();
-			newer.store(map);
-			newer.commit();
-			older.commit();
+			storeInReversedOrder(manager, map);
 
 			// stores only what changed since the newer store, so the storage still misses gamma
 			map.store();
@@ -375,6 +437,36 @@ class LuceneUnstoredCommitTest
 			assertEquals(List.of("alpha", "beta"), texts(lucene(map).query("text:alpha OR text:beta OR text:gamma")));
 			assertEquals(2, CountingPopulator.CALLS.get(), "the index must be rebuilt");
 		});
+	}
+
+	private static void storeInReversedOrder(final EmbeddedStorageManager manager, final GigaMap<Doc> map)
+	{
+		storeInReversedOrder(manager, map, () -> {});
+	}
+
+	/**
+	 * Stores alpha, then beta and gamma with a storer each, and commits beta's storer last: the storage loses
+	 * gamma, the files hold it.
+	 */
+	private static void storeInReversedOrder(
+		final EmbeddedStorageManager manager          ,
+		final GigaMap<Doc>           map              ,
+		final Runnable               beforeOlderCommit
+	)
+	{
+		manager.setRoot(map);
+		map.add(new Doc("alpha"));
+		manager.storeRoot();
+
+		map.add(new Doc("beta"));
+		final Storer older = manager.createStorer();
+		older.store(map);
+		map.add(new Doc("gamma"));
+		final Storer newer = manager.createStorer();
+		newer.store(map);
+		newer.commit();
+		beforeOlderCommit.run();
+		older.commit();
 	}
 
 	private void assertOlderStoreCommittingLastIsRebuilt(
