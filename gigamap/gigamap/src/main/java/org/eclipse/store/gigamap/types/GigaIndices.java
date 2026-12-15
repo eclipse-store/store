@@ -377,11 +377,51 @@ public interface GigaIndices<E> extends GigaMap.Component<E>
 
 		protected void internalRemoveAll()
 		{
-			for(final IndexGroup.Internal<E> indexGroup : this.indexGroups)
+			/*
+			 * Best-effort, like #internalReindex: the map has already dropped its entities and reset its id
+			 * counter, so a failing group must neither keep the others from being cleared nor cost them their
+			 * marks; otherwise they keep entries under ids about to be reused, and a store would not persist the
+			 * clearing. The first exception is rethrown at the end, later ones are suppressed. An Error stops
+			 * the loop and carries an earlier exception as suppressed.
+			 */
+			RuntimeException first = null;
+			try
 			{
-				indexGroup.internalRemoveAll();
+				for(final IndexGroup.Internal<E> indexGroup : this.indexGroups)
+				{
+					try
+					{
+						indexGroup.internalRemoveAll();
+					}
+					catch(final RuntimeException e)
+					{
+						if(first == null)
+						{
+							first = e;
+						}
+						else if(e != first)
+						{
+							first.addSuppressed(e);
+						}
+					}
+					catch(final Error e)
+					{
+						if(first != null)
+						{
+							e.addSuppressed(first);
+						}
+						throw e;
+					}
+				}
 			}
-			this.markStateChangeChildren();
+			finally
+			{
+				this.markStateChangeChildren();
+			}
+			if(first != null)
+			{
+				throw first;
+			}
 		}
 
 		void internalReindex()

@@ -484,11 +484,47 @@ Iterable<KeyValue<String, ? extends VectorIndex<E>>>
         @Override
         public void internalRemoveAll()
         {
-            for(final VectorIndex.Internal<E> index : this.vectorIndices.values())
+            // Best-effort, like internalReindex: the map has already dropped its entities, so one failing index must
+            // not keep the others from being cleared or cost them their marks. An Error stops the loop and carries an
+            // earlier exception as suppressed.
+            RuntimeException first = null;
+            try
             {
-                index.internalRemoveAll();
+                for(final VectorIndex.Internal<E> index : this.vectorIndices.values())
+                {
+                    try
+                    {
+                        index.internalRemoveAll();
+                    }
+                    catch(final RuntimeException e)
+                    {
+                        if(first == null)
+                        {
+                            first = e;
+                        }
+                        else if(e != first)
+                        {
+                            first.addSuppressed(e);
+                        }
+                    }
+                    catch(final Error e)
+                    {
+                        if(first != null)
+                        {
+                            e.addSuppressed(first);
+                        }
+                        throw e;
+                    }
+                }
             }
-            this.markStateChangeChildren();
+            finally
+            {
+                this.markStateChangeChildren();
+            }
+            if(first != null)
+            {
+                throw first;
+            }
         }
 
         /**

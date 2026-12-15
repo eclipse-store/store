@@ -281,6 +281,13 @@ public interface GigaMap<E> extends XIterable<E>, Sized, Iterable<E>
 	 * {@code synchronized(map)} block is therefore interrupted at this point, before anything is changed. While it
 	 * waits for a vector index's lock, new searches of all the map's vector indices wait briefly (at most 100 ms
 	 * each) before they start, so that concurrent searches cannot keep it waiting.
+	 * <p>
+	 * <b>Failure:</b> if an index fails to clear with an exception, the entities are removed anyway, every other
+	 * index is cleared, and the first failure is thrown. An {@link Error} stops the clearing at that index. The
+	 * failed index may still hold entries of the removed entities. Their ids are then not reused, so these entries
+	 * find no entity instead of a new one; call {@link #reindex()} to remove them. Only a later successful
+	 * {@code removeAll()} starts the ids at 0 again. A vector index that fails may also still apply queued
+	 * background operations for the removed entities.
 	 *
 	 * @throws IllegalStateException if called from within a search of one of the map's vector indices (e.g. by a
 	 *         vectorizer), or while the map is read-only or being iterated
@@ -2130,6 +2137,7 @@ public interface GigaMap<E> extends XIterable<E>, Sized, Iterable<E>
 			this.ensureMutability();
 			this.indices.internalPrepareMutation();
 			this.ensureClearedAddingState();
+			final long idsInUse = this.nextFreeId();
 			
 			this.baseSize         = 0;
 			this.baseAddingId     = 0;
@@ -2156,7 +2164,20 @@ public interface GigaMap<E> extends XIterable<E>, Sized, Iterable<E>
 			}
 
 			this.level3.reinitialize(1<<this.level3MinimumLengthExponent);
-			this.indices.internalRemoveAll();
+			try
+			{
+				this.indices.internalRemoveAll();
+			}
+			catch(final RuntimeException | Error e)
+			{
+				/*
+				 * An index that failed to clear may still hold entries of the removed entities. Not reusing their
+				 * ids keeps those entries pointing at empty slots instead of at new entities, as
+				 * #rollbackToEntityId does; reindex() removes them.
+				 */
+				this.baseAddingId = idsInUse;
+				throw e;
+			}
 		}
 		
 		private Iterable<? extends IndexIdentifier<E, ?>> determineIdentityLookupIndices()
