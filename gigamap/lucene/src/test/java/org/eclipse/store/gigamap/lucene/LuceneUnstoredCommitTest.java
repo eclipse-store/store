@@ -464,6 +464,96 @@ class LuceneUnstoredCommitTest
 	}
 
 	@Test
+	void storeRecoversAfterAnErrorThatClosedTheWriter() throws Exception
+	{
+		final AtomicBoolean failOutput = LuceneRemovalAndShutdownTest.FailingDirectoryCreator.FAIL_OUTPUT;
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, new LuceneRemovalAndShutdownTest.FailingDirectoryCreator(this.luceneDir()), false);
+			manager.setRoot(map);
+			map.add(new Doc("alpha"));
+			manager.storeRoot();
+
+			map.add(new Doc("beta"));
+			failOutput.set(true);
+			assertFailsWith(LuceneRemovalAndShutdownTest.FailingDirectoryCreator.OUTPUT_FAILURE, map::store);
+
+			map.store();
+			assertEquals("false", unstoredMark(this.luceneDir()));
+		}
+		finally
+		{
+			failOutput.set(false);
+		}
+		this.withStorage(map ->
+		{
+			assertEquals(List.of("alpha", "beta"), texts(lucene(map).query("text:alpha OR text:beta")));
+			assertEquals(0, CountingPopulator.CALLS.get(), "the files were complete");
+		});
+	}
+
+	@Test
+	void failedUpdateKeepsTheFilesUnstored() throws Exception
+	{
+		this.storeAfterAFailedUpdate(map -> {});
+		assertEquals("true", unstoredMark(this.luceneDir()));
+		this.withStorage(map ->
+		{
+			assertEquals(List.of(), texts(lucene(map).query("text:alpha")));
+			assertEquals(List.of("beta"), texts(lucene(map).query("text:beta")));
+		});
+	}
+
+	@Test
+	void reindexAfterAFailedUpdateAllowsTheMarkAgain() throws Exception
+	{
+		this.storeAfterAFailedUpdate(GigaMap::reindex);
+		assertEquals("false", unstoredMark(this.luceneDir()));
+		this.withStorage(map ->
+		{
+			assertEquals(List.of("beta"), texts(lucene(map).query("text:beta")));
+			assertEquals(0, CountingPopulator.CALLS.get());
+		});
+	}
+
+	@Test
+	void failedAddIsRolledBackAndDoesNotPreventTheMark() throws Exception
+	{
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			manager.setRoot(map);
+			map.add(new Doc("alpha"));
+			manager.storeRoot();
+
+			CountingPopulator.failAfter(0);
+			assertFailsWith(CountingPopulator.FAILURE, () -> map.add(new Doc("beta")));
+			map.store();
+			assertEquals("false", unstoredMark(this.luceneDir()));
+		}
+	}
+
+	private void storeAfterAFailedUpdate(final Consumer<GigaMap<Doc>> beforeStore)
+	{
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			manager.setRoot(map);
+			final long alpha = map.add(new Doc("alpha"));
+			manager.storeRoot();
+
+			CountingPopulator.failAfter(0);
+			assertFailsWith(CountingPopulator.FAILURE, () -> map.update(alpha, d -> d.text = "beta"));
+			assertEquals("beta", map.get(alpha).text, "precondition: the map kept the change");
+			beforeStore.accept(map);
+			map.store();
+		}
+	}
+
+	@Test
 	void failedStoredMarkIsNotWrittenByALaterClose() throws Exception
 	{
 		final AtomicBoolean failSync = LuceneRemovalAndShutdownTest.FailingDirectoryCreator.FAIL_SYNC;

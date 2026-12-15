@@ -59,6 +59,8 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.MMapDirectory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -577,9 +579,12 @@ class LuceneRemovalAndShutdownTest
 	{
 		static final AtomicBoolean FAIL_CLOSE = new AtomicBoolean();
 		static final AtomicBoolean FAIL_SYNC  = new AtomicBoolean();
+		// fails a flush, after which Lucene closes the writer for good
+		static final AtomicBoolean FAIL_OUTPUT = new AtomicBoolean();
 
-		static final String CLOSE_FAILURE = "close failed";
-		static final String SYNC_FAILURE  = "sync failed";
+		static final String CLOSE_FAILURE  = "close failed";
+		static final String SYNC_FAILURE   = "sync failed";
+		static final String OUTPUT_FAILURE = "no space left";
 
 		final String path;
 
@@ -596,6 +601,16 @@ class LuceneRemovalAndShutdownTest
 			{
 				return new FilterDirectory(new MMapDirectory(Path.of(this.path)))
 				{
+					@Override
+					public IndexOutput createOutput(final String name, final IOContext context) throws IOException
+					{
+						if(FAIL_OUTPUT.getAndSet(false))
+						{
+							throw new IOException(OUTPUT_FAILURE);
+						}
+						return super.createOutput(name, context);
+					}
+
 					@Override
 					public void sync(final Collection<String> names) throws IOException
 					{
