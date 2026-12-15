@@ -1,6 +1,50 @@
 = Changelog
 
 
+== 4.4.0
+
+=== Features
+
+* Validation of loaded data and received type information: entity and list lengths are checked against the loaded data and the type handler's persisted minimum and maximum length, nesting depth, type ids and handler/type name counts of received type information are bounded, and colliding type ids fail on import. New opt-in type filter `PersistenceFoundation#setTypeFilter` https://github.com/eclipse-serializer/serializer/pull/332[[332]]
+* Collection capacities, load factors and hash densities are derived from the actual element count on load, `SerializerFoundation` defaults to the Fitting length controller https://github.com/eclipse-serializer/serializer/pull/332[[332]]
+* xref:storage:loading-data/lazy-loading/clearing-lazy-references.adoc[Clearing of Lazy references]: the memory check is based on the heap usage after the last GC, and the current `LazyReferenceManager` is started atomically on a storage start so it is no longer left stopped by a concurrent `set()` or another storage's shutdown https://github.com/eclipse-serializer/serializer/pull/324[[324]]
+* Memory statistics based on the heap usage after the last GC (`MemoryStatistics#usedAfterLastGc()`, `gcCount()` and others, new `JdkMemoryStatistics`), `LazyReferenceManager.startGlobal(controller)` https://github.com/eclipse-serializer/serializer/pull/324[[324]]
+* `PersistenceObjectRegistry.iterateObjectIds()` iterates the registered object ids without resolving the instances https://github.com/eclipse-serializer/serializer/pull/328[[328]]
+* GigaMap Lucene: hit ids are read from doc values, and searches run outside the GigaMap monitor, so `size()`, `get()`, writes and other searches no longer wait for them https://github.com/eclipse-store/store/pull/887[[887]]
+* GigaMap JVector
+** Reuse of vectors and buffers during graph construction and rebuild, about 20% shorter build time and 99.5% less allocation on the measured workload https://github.com/eclipse-store/store/pull/864[[864]] https://github.com/eclipse-store/store/pull/900[[900]]
+** Update to jvector 4.0.2, vectors are read into `FloatArray` destinations so the native SIMD provider works https://github.com/eclipse-store/store/pull/896[[896]]
+* Import conflicts are logged by their own lazily created logger `StorageEntityCache.ImportConflicts`, which is a child of the previous logger, so existing configuration still applies https://github.com/eclipse-store/store/pull/895[[895]]
+
+=== Bugfixes
+
+* Lazy references
+** The Lazy memory check uses the heap usage after the last GC against a quota of the maximum heap (default quota now 0.8), which prevents reload storms with concurrent collectors such as ZGC https://github.com/eclipse-serializer/serializer/pull/324[[324]]
+** The `LazyReferenceManager` cleanup thread survives exceptions and errors, and `clear()` / `unloadAll` no longer clear used-marked references, so unstored GigaMap segment changes are not lost https://github.com/eclipse-serializer/serializer/pull/324[[324]]
+** One failing lazy reference no longer stops the `LazyReferenceManager` from clearing, `ControlledLazyReference` without a clear controller is not cleared instead of throwing a `NullPointerException` https://github.com/eclipse-serializer/serializer/pull/329[[329]]
+** `LazyReferenceManager` statistics are counted in the check loop instead of resolving every entry per cycle https://github.com/eclipse-serializer/serializer/pull/327[[327]]
+* Storage
+** `StorageTaskBroker` kept the last processed storage flush and with it every later task, which let read-mostly applications grow without bound https://github.com/eclipse-store/store/pull/878[[878]]
+** Abandoned storages and vector indices are no longer kept alive under ZGC https://github.com/eclipse-store/store/pull/894[[894]]
+** Weak references are no longer resolved needlessly (`refersTo()` instead of `get()`) in `DefaultObjectRegistry`, `BufferRegistry` and the `BatchStorer` flusher, so dropped instances can be collected under ZGC https://github.com/eclipse-serializer/serializer/pull/326[[326]] https://github.com/eclipse-serializer/serializer/pull/328[[328]]
+** Store-by-value caches keep capacities when copying values, and the REST viewer can load objects with the new length check of loaded data https://github.com/eclipse-store/store/pull/902[[902]]
+* Serializer
+** Report the stored minimum length of empty `BitSet`s, which the storage rejected on restart with "Invalid entity length" https://github.com/eclipse-serializer/serializer/pull/331[[331]]
+** Unresolved `InetSocketAddress` values are loaded unresolved https://github.com/eclipse-serializer/serializer/pull/332[[332]]
+* GigaMap index correctness
+** Bitmap indices: removals from composite indices and `removeAll()` on binary indices are persisted, so removed entities no longer reappear after a restart. Storages written before this fix can still contain stale entries, `GigaMap.reindex()` followed by `store()` rebuilds the indices https://github.com/eclipse-store/store/pull/901[[901]]
+** JVector: `DOT_PRODUCT` results below a dot product of -1 are no longer dropped https://github.com/eclipse-store/store/pull/898[[898]]
+* GigaMap JVector
+** The index stays consistent when a graph insertion fails, the previous vector and node are restored https://github.com/eclipse-store/store/pull/880[[880]]
+** Errors of background work are reported and no longer cancel the periodic optimization and persistence https://github.com/eclipse-store/store/pull/882[[882]]
+** A failed PQ / NVQ compressor training also falls back on an `Error` instead of being retried at every interval https://github.com/eclipse-store/store/pull/883[[883]]
+** Storage shutdown deadlock caused by an unused vector index with lost files https://github.com/eclipse-store/store/pull/884[[884]]
+
+=== Other changes
+
+* `storage-restclient-app-standalone-assembly`, `storage-converter` and `storage-migrator` are no longer published to Maven Central and are built from source https://github.com/eclipse-store/store/pull/890[[890]] https://github.com/eclipse-store/store/pull/891[[891]]
+
+
 == 4.3.0
 
 === Features
