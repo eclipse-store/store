@@ -35,7 +35,10 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoDeletionPolicy;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.Lock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -49,6 +52,8 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class LuceneRegisterExistingIndexTest
 {
+	private static final String REJECTED = "already holds a Lucene index with documents";
+
 	@TempDir
 	Path temp;
 
@@ -105,6 +110,23 @@ class LuceneRegisterExistingIndexTest
 	}
 
 	@Test
+	void indexWrittenBetweenTheCheckAndTheWriterIsRejected() throws Exception
+	{
+		final Path         dir = this.temp.resolve("lucene");
+		final GigaMap<Doc> map = GigaMap.New();
+		map.add(new Doc("alpha"));
+
+		assertFailsWith(REJECTED, () -> register(map, new RacingDirectoryCreator(dir), true));
+		assertNull(map.index().get(LuceneIndex.class), "the rejected index must not stay registered");
+		try(final FSDirectory     directory = FSDirectory.open(dir);
+			final DirectoryReader reader    = DirectoryReader.open(directory))
+		{
+			assertEquals(1, reader.numDocs(), "only the foreign document");
+		}
+		assertDoesNotThrow(() -> openWriter(dir), "the write lock must be free");
+	}
+
+	@Test
 	void anExistingEmptyIndexIsAccepted() throws Exception
 	{
 		final Path dir = this.temp.resolve("lucene");
@@ -134,7 +156,7 @@ class LuceneRegisterExistingIndexTest
 	{
 		final String[] before = listing(dir);
 		// a directory with documents must be rejected
-		assertFailsWith("already holds a Lucene index with documents", () -> register(map, DirectoryCreator.MMap(dir), true));
+		assertFailsWith(REJECTED, () -> register(map, DirectoryCreator.MMap(dir), true));
 		assertNull(map.index().get(LuceneIndex.class), "the rejected index must not stay registered");
 		assertArrayEquals(before, listing(dir), "the directory must be left as it was");
 		assertDoesNotThrow(() -> openWriter(dir), "the write lock must be free");
@@ -153,6 +175,55 @@ class LuceneRegisterExistingIndexTest
 		try(final Stream<Path> files = Files.list(dir))
 		{
 			return files.map(p -> p.getFileName().toString()).sorted().toArray(String[]::new);
+		}
+	}
+
+
+	///////////////////////////////////////////////////////////////////////////
+	// fixtures //
+	/////////////
+
+	/** Another writer commits a document after the registration's check and before its writer takes the lock. */
+	static final class RacingDirectoryCreator extends DirectoryCreator
+	{
+		final Path path;
+
+		RacingDirectoryCreator(final Path path)
+		{
+			super();
+			this.path = path;
+		}
+
+		@Override
+		public Directory createDirectory()
+		{
+			try
+			{
+				return new FilterDirectory(FSDirectory.open(this.path))
+				{
+					private int locks;
+
+					@Override
+					public Lock obtainLock(final String name) throws IOException
+					{
+						if(++this.locks == 2)
+						{
+							try(final FSDirectory directory = FSDirectory.open(RacingDirectoryCreator.this.path);
+								final IndexWriter writer    = new IndexWriter(directory, new IndexWriterConfig()))
+							{
+								final Document document = new Document();
+								document.add(new StringField("text", "foreign", Store.YES));
+								writer.addDocument(document);
+							}
+						}
+						return super.obtainLock(name);
+					}
+				};
+			}
+			catch(final IOException e)
+			{
+				throw new RuntimeException(e);
+			}
 		}
 	}
 

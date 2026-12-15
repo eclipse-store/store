@@ -328,6 +328,101 @@ class LuceneUnstoredCommitTest
 	}
 
 	@Test
+	void olderStoreCommittingLastIsRebuiltAfterARestart() throws Exception
+	{
+		this.assertOlderStoreCommittingLastIsRebuilt(true, map -> {});
+	}
+
+	@Test
+	void olderStoreOfACleanIndexCommittingLastIsRebuiltAfterARestart() throws Exception
+	{
+		this.assertOlderStoreCommittingLastIsRebuilt(false, map -> {});
+	}
+
+	@Test
+	void olderStoreCommittingLastMarksAClosedIndex() throws Exception
+	{
+		this.assertOlderStoreCommittingLastIsRebuilt(true, map -> lucene(map).close());
+	}
+
+	@Test
+	void laterStoresDoNotTrustTheFilesAfterAnOlderStoreCommittedLast() throws Exception
+	{
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			manager.setRoot(map);
+			map.add(new Doc("alpha"));
+			manager.storeRoot();
+
+			map.add(new Doc("beta"));
+			final Storer older = manager.createStorer();
+			older.store(map);
+			map.add(new Doc("gamma"));
+			final Storer newer = manager.createStorer();
+			newer.store(map);
+			newer.commit();
+			older.commit();
+
+			// stores only what changed since the newer store, so the storage still misses gamma
+			map.store();
+			assertEquals("true", unstoredMark(this.luceneDir()));
+		}
+
+		this.withStorage(map ->
+		{
+			assertEquals(List.of("alpha", "beta"), texts(lucene(map).query("text:alpha OR text:beta OR text:gamma")));
+			assertEquals(2, CountingPopulator.CALLS.get(), "the index must be rebuilt");
+		});
+	}
+
+	private void assertOlderStoreCommittingLastIsRebuilt(
+		final boolean                olderHasChanges  ,
+		final Consumer<GigaMap<Doc>> beforeOlderCommit
+	)
+		throws Exception
+	{
+		final Path dir = this.luceneDir();
+		final long gamma;
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(dir), false);
+			manager.setRoot(map);
+			map.add(new Doc("alpha"));
+			manager.storeRoot();
+
+			if(olderHasChanges)
+			{
+				map.add(new Doc("beta"));
+			}
+			final Storer older = manager.createStorer();
+			older.store(map);
+			gamma = map.add(new Doc("gamma"));
+			final Storer newer = manager.createStorer();
+			newer.store(map);
+
+			newer.commit();
+			assertEquals("false", unstoredMark(dir), "precondition: the newer store marked the files stored");
+			beforeOlderCommit.accept(map);
+			older.commit();
+			assertEquals("true", unstoredMark(dir), "the storage is behind the files again");
+
+		}
+
+		this.withStorage(map ->
+		{
+			assertEquals(gamma, map.size(), "precondition: the older store won, gamma is lost");
+			assertEquals(gamma, map.add(new Doc("delta")), "precondition: delta reuses the id of gamma");
+			assertEquals(List.of(), texts(lucene(map).query("text:gamma")), "delta must not answer for gamma");
+			assertEquals(List.of("delta"), texts(lucene(map).query("text:delta")));
+			map.store();
+		});
+		assertEquals("false", unstoredMark(dir), "after the rebuild a store marks the files stored again");
+	}
+
+	@Test
 	void removalBetweenTheStorePhasesLeavesTheFilesUnstored() throws Exception
 	{
 		final long beta = this.storeAroundAndRestart(map -> assertTrue(removeLucene(map)));

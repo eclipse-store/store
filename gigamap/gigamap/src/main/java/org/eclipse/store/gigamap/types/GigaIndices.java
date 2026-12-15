@@ -837,6 +837,12 @@ public interface GigaIndices<E> extends GigaMap.Component<E>
 						+ "use BitmapIndices#removeIndex(String) to remove individual bitmap indices."
 					);
 				}
+				if(match.internalIsRemovedUnderMonitor())
+				{
+					disposeRemoved(match);
+					this.deregister(match);
+					return true;
+				}
 				found = match;
 			}
 
@@ -845,24 +851,34 @@ public interface GigaIndices<E> extends GigaMap.Component<E>
 			// for the parentMap monitor, so closing under the monitor could dead-lock. Drop the group from the
 			// registry only after close() succeeds, so a failing close leaves it registered (and re-closeable)
 			// rather than detached-but-unclosed.
+			disposeRemoved(found);
+
+			synchronized(this.parentMap())
+			{
+				this.deregister(found);
+			}
+			return true;
+		}
+
+		private static void disposeRemoved(final IndexGroup.Internal<?> group)
+		{
 			try
 			{
-				found.internalDispose(true);
+				group.internalDispose(true);
 			}
 			catch(final IOException e)
 			{
 				throw new RuntimeException(
-					"Failed to close index group \"" + found.getClass().getName() + "\" while removing it.",
+					"Failed to close index group \"" + group.getClass().getName() + "\" while removing it.",
 					e
 				);
 			}
+		}
 
-			synchronized(this.parentMap())
-			{
-				this.indexGroups.removeOne(found);
-				this.markStateChangeInstance();
-			}
-			return true;
+		private void deregister(final IndexGroup.Internal<E> group)
+		{
+			this.indexGroups.removeOne(group);
+			this.markStateChangeInstance();
 		}
 
 		/**

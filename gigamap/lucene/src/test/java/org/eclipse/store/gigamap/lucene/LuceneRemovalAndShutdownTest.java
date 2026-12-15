@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.eclipse.store.gigamap.types.GigaIndices;
 import org.eclipse.store.gigamap.types.GigaMap;
 import org.eclipse.store.gigamap.types.IndexGroup;
 import org.eclipse.store.gigamap.types.IndexLocation;
@@ -32,6 +33,9 @@ import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MonitorInfo;
+import java.lang.management.ThreadInfo;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -87,6 +91,7 @@ class LuceneRemovalAndShutdownTest
 		FailingDirectoryCreator.FAIL_CLOSE.set(false);
 		FailingDirectoryCreator.FAIL_SYNC.set(false);
 		FailingCloseAnalyzerCreator.FAIL_CLOSE.set(false);
+		FailingCloseAnalyzerCreator.ON_CLOSE.set(null);
 	}
 
 
@@ -145,6 +150,37 @@ class LuceneRemovalAndShutdownTest
 			assertTrue(removeLucene(map));
 			assertNull(map.index().get(LuceneIndex.class));
 		}
+	}
+
+	@Test
+	void theRemovalDisposesAndDeregistersUnderOneHoldOfTheMonitor()
+	{
+		final GigaMap<Doc> map = newMap();
+		map.index().register(LuceneIndex.Category(LuceneContext.New(
+			null, new FailingCloseAnalyzerCreator(), new CountingPopulator(), false
+		)));
+		map.add(new Doc("alpha"));
+
+		// Otherwise a store between the two steps saves the index as registered, without the writes it ignored.
+		// The index locks the map for its own close, so the frame that locked it tells.
+		final AtomicBoolean heldByRemoval = new AtomicBoolean();
+		FailingCloseAnalyzerCreator.ON_CLOSE.set(() ->
+		{
+			final ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(
+				new long[]{Thread.currentThread().getId()}, true, false
+			)[0];
+			for(final MonitorInfo monitor : info.getLockedMonitors())
+			{
+				if(monitor.getIdentityHashCode() == System.identityHashCode(map)
+					&& monitor.getLockedStackFrame().getClassName().startsWith(GigaIndices.class.getName())
+				)
+				{
+					heldByRemoval.set(true);
+				}
+			}
+		});
+		assertTrue(removeLucene(map));
+		assertTrue(heldByRemoval.get());
 	}
 
 	@Test
@@ -594,6 +630,8 @@ class LuceneRemovalAndShutdownTest
 		static final AtomicBoolean FAIL_CLOSE = new AtomicBoolean();
 		static final String        FAILURE    = "analyzer close failed";
 
+		static final AtomicReference<Runnable> ON_CLOSE = new AtomicReference<>();
+
 		@Override
 		public Analyzer createAnalyzer()
 		{
@@ -611,6 +649,11 @@ class LuceneRemovalAndShutdownTest
 				{
 					standard.close();
 					super.close();
+					final Runnable onClose = ON_CLOSE.getAndSet(null);
+					if(onClose != null)
+					{
+						onClose.run();
+					}
 					if(FAIL_CLOSE.getAndSet(false))
 					{
 						throw new IllegalStateException(FAILURE);
