@@ -98,7 +98,7 @@ articles.add(new Article("Python Guide", "Learn Python programming...", "Jane"))
 articles.add(new Article("Java Tips", "Best practices for Java...", "John"));
 ----
 
-NOTE: Registration order does not matter. If the GigaMap already holds entities when the index is registered, they are back-filled into the new index, so a subsequent `query` finds them just like entities added afterwards. On a very large GigaMap this back-fill iterates all entities once, which can take a while; registering the index before bulk-loading avoids that initial scan.
+NOTE: Registration order does not matter. If the GigaMap already holds entities when the index is registered, they are back-filled into the new index, so a subsequent `query` finds them just like entities added afterwards. On a very large GigaMap this back-fill iterates all entities once, which can take a while; registering the index before bulk-loading avoids that initial scan. An external directory must not already hold an index with documents, e.g. from a removed index or an earlier storage: the registration then fails (see xref:indexing/lucene/configuration.adoc#_resource_management[Resource Management]).
 
 Query using the Lucene query syntax.
 
