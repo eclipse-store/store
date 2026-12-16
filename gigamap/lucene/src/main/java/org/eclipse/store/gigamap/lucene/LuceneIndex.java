@@ -405,6 +405,9 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		// reloaded map does not have. An open writer must not be used while this is set, see discardUnusableWriter.
 		private transient boolean rebuildOnOpen;
 
+		// Whether this instance ever opened its index: a load is then a reload in the same run, also after close().
+		private transient boolean opened;
+
 		// Terminal until the instance is loaded again: removed from its map, or its storage shut down. Writes
 		// are then ignored, reads and commits fail. Volatile for the checks of searches that need no monitor.
 		private transient volatile boolean removed ;
@@ -1366,8 +1369,8 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		{
 			if(this.shutDown || !this.keepsFilesAcrossRestarts())
 			{
-				// after a shutdown no store can follow; the files of other directories are stored with the map or
-				// do not outlive this run
+				// after a shutdown, an older store that commits last still marks them, see onStorageCommit; the files of
+				// other directories are stored with the map or do not outlive this run
 				return;
 			}
 			// fails e.g. if another writer holds the lock: the files are not this index's to trust any more
@@ -1571,8 +1574,6 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
             // not only in ensureWriter: a populator called by reindex() may have shut the storage down
             this.ensureUsable();
 
-            final boolean rejectExisting = registering && !this.usesGraphDirectory();
-
             final Directory directory = this.createDirectory();
 
             Analyzer      analyzer    = null;
@@ -1591,10 +1592,6 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
                     && !this.usesGraphDirectory()
                     && !DirectoryReader.indexExists(directory)
                 ;
-                if(rejectExisting)
-                {
-                    rejectExistingIndex(directory);
-                }
                 final IndexWriterConfig writerConfig = new IndexWriterConfig(analyzer);
                 if(this.usesGraphDirectory())
                 {
@@ -1605,14 +1602,9 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
                     writerConfig.setMergeScheduler(new SerialMergeScheduler());
                 }
                 indexWriter = new IndexWriter(
-                    directory,
+                    registering && !this.usesGraphDirectory() ? new NewIndexDirectory(directory) : directory,
                     writerConfig
                 );
-                if(rejectExisting && indexWriter.getDocStats().maxDoc > 0)
-                {
-                    // written by another writer after the check above released the lock
-                    throw existingIndexException(directory);
-                }
             }
             catch(final Throwable t)
             {
@@ -1627,6 +1619,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
             this.directory = directory;
             this.analyzer  = analyzer;
             this.writer    = indexWriter;
+            this.opened    = true;
 
             // Cleared before the rebuild, which sets it again if it fails: a populator may use this index.
             final boolean rebuildPending = this.rebuildOnOpen;
@@ -1688,31 +1681,6 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
                 }
             }
             return false;
-        }
-
-        /**
-         * Fails if the directory already holds an index with documents. Checked under the directory's write lock
-         * and before a writer opens, which would delete files of that index it does not reference.
-         */
-        private static void rejectExistingIndex(final Directory directory) throws IOException
-        {
-            try(final Lock lock = directory.obtainLock(IndexWriter.WRITE_LOCK_NAME))
-            {
-                if(DirectoryReader.indexExists(directory)
-                    && SegmentInfos.readLatestCommit(directory).totalMaxDoc() > 0
-                )
-                {
-                    throw existingIndexException(directory);
-                }
-            }
-        }
-
-        private static IllegalStateException existingIndexException(final Directory directory)
-        {
-            return new IllegalStateException(
-                "The directory " + directory + " already holds a Lucene index with documents. Delete it, or"
-                + " register the index on another location."
-            );
         }
 
         /**
@@ -1842,7 +1810,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			this.shutDown            = false;
 			this.checkUnstoredOnOpen = true;
 			this.checkFilesOnOpen    = true;
-			if(!this.usesGraphDirectory() && (this.writer != null || this.writeCounter > 0))
+			if(!this.usesGraphDirectory() && this.opened)
 			{
 				// Reloaded in the same run. staleStore is kept: the map may not have been reloaded with the index,
 				// so it may still be ahead of the storage. The reload counts as a stored change: a store that began
@@ -2024,8 +1992,9 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
         {
             synchronized(this.gigaMap)
             {
-                if(this.removed)
+                if(this.removed && !this.shutDown)
                 {
+                    // the removal marked the files already, but not after a shutdown released the index
                     return;
                 }
                 if(token < this.storedWrites)
@@ -2111,6 +2080,44 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
             this.writer.flush();
             this.writer.commit();
         }
+
+
+		/**
+		 * The directory of a new index. Its writer fails if the directory already holds an index with documents. That
+		 * is checked under the write lock the writer keeps, so no other writer comes in between, and before the writer
+		 * does anything else: opening it deletes older commits and files no commit references.
+		 */
+		private static final class NewIndexDirectory extends FilterDirectory
+		{
+			NewIndexDirectory(final Directory directory)
+			{
+				super(directory);
+			}
+
+			@Override
+			public Lock obtainLock(final String name) throws IOException
+			{
+				final Lock lock = super.obtainLock(name);
+				try
+				{
+					if(DirectoryReader.indexExists(this.in)
+						&& SegmentInfos.readLatestCommit(this.in).totalMaxDoc() > 0
+					)
+					{
+						throw new IllegalStateException(
+							"The directory " + this.in + " already holds a Lucene index with documents. Delete it, or"
+							+ " register the index on another location."
+						);
+					}
+				}
+				catch(final Throwable t)
+				{
+					closeInto(lock, t);
+					throw t;
+				}
+				return lock;
+			}
+		}
 
 
 		/**

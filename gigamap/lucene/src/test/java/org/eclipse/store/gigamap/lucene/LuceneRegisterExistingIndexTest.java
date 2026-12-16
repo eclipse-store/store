@@ -52,7 +52,8 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class LuceneRegisterExistingIndexTest
 {
-	private static final String REJECTED = "already holds a Lucene index with documents";
+	private static final String REJECTED     = "already holds a Lucene index with documents";
+	private static final String UNREFERENCED = "_zz.si";
 
 	@TempDir
 	Path temp;
@@ -87,20 +88,7 @@ class LuceneRegisterExistingIndexTest
 	void foreignFilesAndOlderCommitsSurviveTheRejection() throws Exception
 	{
 		final Path dir = this.temp.resolve("lucene");
-		try(final FSDirectory directory = FSDirectory.open(dir);
-			final IndexWriter writer    = new IndexWriter(directory,
-				new IndexWriterConfig().setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE)))
-		{
-			final Document document = new Document();
-			document.add(new StringField("text", "foreign", Store.YES));
-			writer.addDocument(document);
-			writer.commit();
-			writer.addDocument(document);
-			writer.commit();
-		}
-		// named like an index file, so that any writer opened on the directory deletes it
-		Files.writeString(dir.resolve("_zz.si"), "not referenced by any commit");
-		assertEquals(2, commitCount(dir));
+		writeForeignIndex(dir);
 
 		final GigaMap<Doc> map = GigaMap.New();
 		map.add(new Doc("alpha"));
@@ -110,20 +98,31 @@ class LuceneRegisterExistingIndexTest
 	}
 
 	@Test
-	void indexWrittenBetweenTheCheckAndTheWriterIsRejected() throws Exception
+	void indexWrittenJustBeforeTheLockIsTakenIsRejectedAndLeftUnchanged() throws Exception
 	{
 		final Path         dir = this.temp.resolve("lucene");
 		final GigaMap<Doc> map = GigaMap.New();
 		map.add(new Doc("alpha"));
 
-		assertFailsWith(REJECTED, () -> register(map, new RacingDirectoryCreator(dir), true));
+		final LockHookDirectoryCreator creator = new LockHookDirectoryCreator(dir, () -> writeForeignIndex(dir));
+		assertFailsWith(REJECTED, () -> register(map, creator, true));
 		assertNull(map.index().get(LuceneIndex.class), "the rejected index must not stay registered");
-		try(final FSDirectory     directory = FSDirectory.open(dir);
-			final DirectoryReader reader    = DirectoryReader.open(directory))
-		{
-			assertEquals(1, reader.numDocs(), "only the foreign document");
-		}
+		assertTrue(Files.exists(dir.resolve(UNREFERENCED)), "a file no commit references must survive");
+		assertEquals(2, commitCount(dir), "the older commit point must survive");
 		assertDoesNotThrow(() -> openWriter(dir), "the write lock must be free");
+	}
+
+	@Test
+	void theDirectoryIsCheckedUnderTheLockItsWriterKeeps() throws Exception
+	{
+		final GigaMap<Doc>             map     = GigaMap.New();
+		final LockHookDirectoryCreator creator = new LockHookDirectoryCreator(this.temp.resolve("lucene"), () -> {});
+		map.add(new Doc("alpha"));
+
+		final LuceneIndex<Doc> index = register(map, creator, true);
+		// with a lock of its own for the check, another writer could write an index before the second one is taken
+		assertEquals(1, creator.locks);
+		index.close();
 	}
 
 	@Test
@@ -162,6 +161,25 @@ class LuceneRegisterExistingIndexTest
 		assertDoesNotThrow(() -> openWriter(dir), "the write lock must be free");
 	}
 
+	/** An index with a document in each of two retained commits, and a file no commit references. */
+	private static void writeForeignIndex(final Path dir) throws IOException
+	{
+		try(final FSDirectory directory = FSDirectory.open(dir);
+			final IndexWriter writer    = new IndexWriter(directory,
+				new IndexWriterConfig().setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE)))
+		{
+			final Document document = new Document();
+			document.add(new StringField("text", "foreign", Store.YES));
+			writer.addDocument(document);
+			writer.commit();
+			writer.addDocument(document);
+			writer.commit();
+		}
+		// named like an index file, so that any writer opened on the directory deletes it
+		Files.writeString(dir.resolve(UNREFERENCED), "not referenced by any commit");
+		assertEquals(2, commitCount(dir));
+	}
+
 	private static int commitCount(final Path dir) throws IOException
 	{
 		try(final FSDirectory directory = FSDirectory.open(dir))
@@ -183,15 +201,24 @@ class LuceneRegisterExistingIndexTest
 	// fixtures //
 	/////////////
 
-	/** Another writer commits a document after the registration's check and before its writer takes the lock. */
-	static final class RacingDirectoryCreator extends DirectoryCreator
+	private interface IOAction
 	{
-		final Path path;
+		void run() throws IOException;
+	}
 
-		RacingDirectoryCreator(final Path path)
+	/** Counts the locks taken and runs an action before the first one. */
+	static final class LockHookDirectoryCreator extends DirectoryCreator
+	{
+		final Path     path           ;
+		final IOAction beforeFirstLock;
+
+		int locks;
+
+		LockHookDirectoryCreator(final Path path, final IOAction beforeFirstLock)
 		{
 			super();
-			this.path = path;
+			this.path            = path           ;
+			this.beforeFirstLock = beforeFirstLock;
 		}
 
 		@Override
@@ -201,20 +228,12 @@ class LuceneRegisterExistingIndexTest
 			{
 				return new FilterDirectory(FSDirectory.open(this.path))
 				{
-					private int locks;
-
 					@Override
 					public Lock obtainLock(final String name) throws IOException
 					{
-						if(++this.locks == 2)
+						if(++LockHookDirectoryCreator.this.locks == 1)
 						{
-							try(final FSDirectory directory = FSDirectory.open(RacingDirectoryCreator.this.path);
-								final IndexWriter writer    = new IndexWriter(directory, new IndexWriterConfig()))
-							{
-								final Document document = new Document();
-								document.add(new StringField("text", "foreign", Store.YES));
-								writer.addDocument(document);
-							}
+							LockHookDirectoryCreator.this.beforeFirstLock.run();
 						}
 						return super.obtainLock(name);
 					}

@@ -360,6 +360,16 @@ class LuceneUnstoredCommitTest
 	}
 
 	@Test
+	void olderStoreCommittingLastMarksAnIndexReleasedByTheShutdownAndRemovedThen() throws Exception
+	{
+		this.assertOlderStoreCommittingLastIsRebuilt(true, map ->
+		{
+			((GigaMap.Default<Doc>)map).releaseOnShutdown();
+			assertTrue(removeLucene(map));
+		});
+	}
+
+	@Test
 	void reloadingTheIndexKeepsItUnstoredAfterAnOlderStoreCommittedLast() throws Exception
 	{
 		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
@@ -396,6 +406,35 @@ class LuceneUnstoredCommitTest
 			map.store();
 			assertEquals("false", unstoredMark(this.luceneDir()), "an ordinary reload does not prevent the mark");
 			assertEquals(1, committedDocs(this.luceneDir()));
+		}
+	}
+
+	@Test
+	void reloadingALoadedIndexThatWasOnlySearchedAndClosedRebuildsIt() throws Exception
+	{
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			manager.setRoot(map);
+			map.add(new Doc("alpha"));
+			manager.storeRoot();
+		}
+
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc>     map   = manager.root();
+			final LuceneIndex<Doc> index = lucene(map);
+			final List<Doc>        found = index.query("text:alpha");
+			assertEquals(List.of("alpha"), texts(found));
+			index.close();
+
+			// stands for an entity the reload changed in the map: the index does not see it
+			found.get(0).text = "beta";
+			Reloader.New(manager.persistenceManager()).reloadFlat(index);
+
+			assertEquals(List.of(), texts(index.query("text:alpha")), "the old document must be gone");
+			assertEquals(List.of("beta"), texts(index.query("text:beta")));
 		}
 	}
 
