@@ -34,7 +34,6 @@ import org.eclipse.serializer.exceptions.IORuntimeException;
 import org.eclipse.serializer.math.XMath;
 import org.eclipse.serializer.persistence.binary.types.BinaryTypeHandler;
 import org.eclipse.serializer.persistence.types.Storer;
-import org.eclipse.serializer.util.X;
 import org.eclipse.serializer.util.logging.Logging;
 import org.eclipse.store.gigamap.types.*;
 
@@ -808,21 +807,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			final A      searchResultAcceptor
 		)
 		{
-			this.ensureUsable();
-			if(maxResults <= 0)
-			{
-				return searchResultAcceptor;
-			}
-			
-			try
-			{
-				this.searchHits(queryText, null, maxResults, searchResultAcceptor);
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
-
+			this.searchHits(queryText, null, maxResults, searchResultAcceptor);
 			return searchResultAcceptor;
 		}
 		
@@ -839,25 +824,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			final A     searchResultAcceptor
 		)
 		{
-			// Lucene's IndexSearcher.search(query, numHits) rejects numHits <= 0. A non-positive limit
-			// simply means "no results wanted", which most notably happens for the default-maxResults
-			// overloads on an empty map (defaultMaxResults() derives from gigaMap.size()), so return the
-			// unmodified acceptor instead of throwing - just like the sibling overloads do.
-			this.ensureUsable();
-			if(maxResults <= 0)
-			{
-				return searchResultAcceptor;
-			}
-
-			try
-			{
-				this.searchHits(null, query, maxResults, searchResultAcceptor);
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
-
+			this.searchHits(null, query, maxResults, searchResultAcceptor);
 			return searchResultAcceptor;
 		}
 
@@ -895,38 +862,14 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		public LuceneSearchResult<E> search(final Query query, final int maxResults)
 		{
 			notNull(query);
-			this.ensureUsable();
-			if(maxResults <= 0)
-			{
-				return new LuceneSearchResult.Default<>(X.empty());
-			}
-			try
-			{
-				return this.toSearchResult(this.searchHits(null, query, maxResults, null));
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
+			return this.toSearchResult(this.searchHits(null, query, maxResults, null));
 		}
 
 		@Override
 		public LuceneSearchResult<E> search(final String queryText, final int maxResults)
 		{
 			notNull(queryText);
-			this.ensureUsable();
-			if(maxResults <= 0)
-			{
-				return new LuceneSearchResult.Default<>(X.empty());
-			}
-			try
-			{
-				return this.toSearchResult(this.searchHits(queryText, null, maxResults, null));
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
+			return this.toSearchResult(this.searchHits(queryText, null, maxResults, null));
 		}
 
 		// the hits as a result whose entries load their entities from the map when they are asked for them.
@@ -1000,6 +943,32 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		}
 
 		/*
+		 * Searches as runSearch does. A limit of 0 or less means that no results are wanted, e.g. the default limit
+		 * of an empty map; Lucene would reject it.
+		 */
+		private Hits searchHits(
+			final String                          queryText           ,
+			final Query                           query               ,
+			final int                             maxResults          ,
+			final SearchResultAcceptor<? super E> searchResultAcceptor
+		)
+		{
+			this.ensureUsable();
+			if(maxResults <= 0)
+			{
+				return new Hits(null, query, new ScoreDoc[0], new long[0]);
+			}
+			try
+			{
+				return this.runSearch(queryText, query, maxResults, searchResultAcceptor);
+			}
+			catch(final IOException e)
+			{
+				throw new IORuntimeException(e);
+			}
+		}
+
+		/*
 		 * Searches the index for the query, given as a text to parse or as a query, reads the entity ids of the
 		 * hits and, if an acceptor is passed, passes the hits to it.
 		 *
@@ -1016,7 +985,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		 *
 		 * On a thread that already holds the monitor, the whole search runs under it.
 		 */
-		private Hits searchHits(
+		private Hits runSearch(
 			final String                          queryText           ,
 			final Query                           query               ,
 			final int                             maxResults          ,
@@ -1582,9 +1551,9 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 
             final Directory directory = this.createDirectory();
 
-            Analyzer      analyzer    = null;
-            IndexWriter   indexWriter = null;
-            final boolean filesMissing;
+            Analyzer          analyzer = null;
+            final IndexWriter indexWriter ;
+            final boolean     filesMissing;
             try
             {
                 analyzer = this.context.analyzerCreator().createAnalyzer();
@@ -1616,7 +1585,6 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
             {
                 // e.g. the writer lock is held elsewhere: discard what was created so far instead of
                 // leaking it, and let the caller decide whether to retry.
-                closeInto(indexWriter == null ? null : indexWriter::rollback, t);
                 closeInto(analyzer , t);
                 closeInto(directory, t);
                 throw t;
