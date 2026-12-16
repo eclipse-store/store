@@ -16,6 +16,8 @@ package org.eclipse.store.gigamap.types;
 
 import org.eclipse.serializer.persistence.types.Storer;
 
+import java.io.Closeable;
+import java.io.IOException;
 import java.util.Arrays;
 
 /**
@@ -85,7 +87,39 @@ public interface IndexGroup<E> extends GigaMap.Component<E>
 		{
 			// nothing to prepare by default
 		}
-		
+
+		/**
+		 * Called when this group leaves its {@link GigaMap}: removed from it ({@code removed == true}) or its
+		 * storage shut down ({@code removed == false}). Called outside the map's monitor, except for the removal of
+		 * a group that {@link #internalIsRemovedUnderMonitor()}, and possibly more than once (concurrent removals, a
+		 * removal after a shutdown, a repeated shutdown), so it must be idempotent.
+		 * A failing call leaves the group registered.
+		 * <p>
+		 * The default closes a {@link Closeable} group.
+		 *
+		 * @param removed whether the group is removed from its map, rather than its storage shut down
+		 * @throws IOException if releasing the group's resources fails
+		 */
+		public default void internalDispose(final boolean removed) throws IOException
+		{
+			if(this instanceof Closeable)
+			{
+				((Closeable)this).close();
+			}
+		}
+
+		/**
+		 * Whether a removal disposes and deregisters this group under one hold of the map's monitor, so that no
+		 * write or store of the map sees a disposed group that is still registered. Only for a group whose
+		 * {@link #internalDispose(boolean)} waits for no thread that may itself wait for the monitor.
+		 *
+		 * @return {@code false} by default
+		 */
+		public default boolean internalIsRemovedUnderMonitor()
+		{
+			return false;
+		}
+
 		/**
 		 * Updates all affected entries in the indices of this group.
 		 *

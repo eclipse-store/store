@@ -176,6 +176,20 @@ for (Article article : bulkArticles)
 luceneIndex.commit();
 ----
 
+=== Consistency with the Storage
+
+An index in an external directory (`DirectoryCreator.MMap(...)` or a custom `DirectoryCreator`) is a second persistence target next to the storage. It is kept consistent with what the storage holds:
+
+* Changes that were not stored with the GigaMap and not committed to the index yet are rolled back when the storage shuts down. Committed ones are handled as described next.
+* A Lucene commit that no store of the GigaMap has confirmed yet is marked in the index. That happens with `autoCommit` enabled after every write, after an explicit `commit()` between stores, and when a store fails, is never committed, or commits after a newer one. After a restart, such an index is rebuilt from the entities when it is first used, and a warning is logged. The rebuild runs inside that first use, under the GigaMap's lock, so other operations on the map wait for it.
+* The next successful store of the GigaMap marks the index as stored again, also a `gigaMap.store()` without changes, and also after `close()`: the store then opens the index again. After a restart this requires that the index was used before the store: an application that never stores the map after the rebuild rebuilds the index at every start; a read-only storage cannot avoid that.
+* When a store commits after a newer one, the storage holds the older state again, and entities of the newer store can be lost. The index then stays marked until the next restart, whatever is stored in between. If the mark cannot be written, the next stores of the GigaMap try again and fail until it succeeds. The same applies to a store that began before the GigaMap was reloaded. This relies on the order in which the index is notified of the commits, so it does not cover stores that commit at the same moment, a crash directly after the older commit, or a store that began before the index was registered. Do not let stores of the same GigaMap overlap, and do not change the GigaMap between `store(storer)` and `storer.commit()`: such a change can be lost while the index holds it. If that happened, call `gigaMap.reindex()` after the restart.
+* When an update or a removal fails in the index, the GigaMap may keep the change while the index misses it. The exception tells the caller; the index stays marked until `gigaMap.reindex()` succeeds, or is rebuilt after the next restart. If the failure was an `Error`, the GigaMap may never store the change, so the index then stays marked until the next restart in any case.
+* When an I/O error, such as a full disk, makes Lucene close its writer, the index is rebuilt from the entities on its next use or by the next store.
+* Reloading a GigaMap that is in use (`Reloader`) rebuilds its index from the entities on the next use, under the GigaMap's lock.
+
+An index in the embedded storage (no directory creator) is part of the stored object graph, and a `ByteBuffers` directory is rebuilt on every start, so neither needs this.
+
 == Thread Safety
 
 The Lucene index is safe for concurrent access from multiple threads.
@@ -184,7 +198,7 @@ The Lucene index is safe for concurrent access from multiple threads.
 * Searches (`search(...)` and `query(...)`) hold the GigaMap's lock only to prepare: to refresh the index reader after writes and to parse the query text. The Lucene search itself runs without the lock, so other searches, `size()`, `get(long)` and writes on the same GigaMap do not wait for it, and several searches on one GigaMap run in parallel. Custom `Query` implementations must therefore not rely on the GigaMap's lock.
 * A search result is the same as if the whole search had run under the lock at the moment it returns: if the index changed while the search ran, the search runs again under the lock. The entities of a `search(...)` result are loaded from the GigaMap when they are accessed, so they reflect later changes.
 * The `SearchResultAcceptor` of `query(...)` is called under the GigaMap's lock, once per hit, with the entity the GigaMap holds at that moment.
-* A search that is still running when the index is closed finishes, and then opens the index again, just like a search started after `close()`.
+* A search that is still running when the index is closed finishes, and then opens the index again, just like a search started after `close()`. A search that is still running when the index is removed from its GigaMap or its storage shuts down fails.
 
 == Resource Management
 
@@ -195,4 +209,8 @@ The Lucene index implements `Closeable`. Call `close()` to release resources.
 luceneIndex.close();
 ----
 
-After closing, the index can be re-initialized on the next query.
+After closing, the index can be re-initialized on the next query. `close()` commits the index's changes first.
+
+Removing the index from its GigaMap (`gigaMap.index().remove(...)`) and shutting down the storage are final: the `LuceneIndex` instance cannot be used any more, its searches and `commit()` throw an `IllegalStateException`, and it does not take the directory's lock again. After a restart, get the index from the loaded GigaMap again (`gigaMap.index().get(LuceneIndex.class)`); a reference kept from before the restart fails. After a shutdown, a store of a GigaMap that still holds the released index fails.
+
+Removing an index does not delete the files of an external directory. The removal marks those files as not stored, so an index that is still registered after a restart, because the removal was not stored, is rebuilt. A new index cannot be registered on a directory that still holds an index with documents: the registration fails with an `IllegalStateException`, and no index file in the directory is changed. Delete the old files first, or register the new index on another location. A directory that holds an empty index is accepted.

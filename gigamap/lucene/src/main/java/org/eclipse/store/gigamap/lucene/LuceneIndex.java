@@ -34,7 +34,6 @@ import org.eclipse.serializer.exceptions.IORuntimeException;
 import org.eclipse.serializer.math.XMath;
 import org.eclipse.serializer.persistence.binary.types.BinaryTypeHandler;
 import org.eclipse.serializer.persistence.types.Storer;
-import org.eclipse.serializer.util.X;
 import org.eclipse.serializer.util.logging.Logging;
 import org.eclipse.store.gigamap.types.*;
 
@@ -43,6 +42,7 @@ import java.io.IOException;
 import java.io.Reader;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.*;
@@ -265,14 +265,23 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
      * After a {@link GigaMap#reindex()} that failed while rebuilding, this rebuilds the index from the
      * entities first, and fails if that rebuild fails. A {@code reindex()} that could not open the
      * index changed nothing, so there is nothing to rebuild or commit.
+     * <p>
+     * For an index in an external directory, a commit that is not followed by a store of the {@link GigaMap}
+     * may hold changes the storage does not have; such an index is rebuilt from the entities after a restart.
+     *
+     * @throws IllegalStateException if this index was removed from its map or shut down with its storage
      */
     public void commit();
-	
+
 	/**
-	 * Closes this index and all resources associated with it.
+	 * Closes this index and all resources associated with it, after committing its changes.
 	 * <p>
 	 * Note that this index can be re-used after it was closed.
 	 * Internally, it uses lazy initialization, which will be triggered again after it was closed.
+	 * <p>
+	 * Removing the index from its {@link GigaMap} or shutting down the storage is final: the instance cannot
+	 * be used any more, its searches and {@link #commit()} fail. After a restart, get the index from the loaded
+	 * map again.
 	 */
 	@Override
 	public void close();
@@ -325,7 +334,14 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		private final static Logger LOG = Logging.getLogger(LuceneIndex.class);
 
 		private final static String ENTITY_ID_FIELD = "_id_";
-		
+
+		// Commit user data of an external directory: "true" while the commit may hold changes the storage does
+		// not have, "false" once a storage commit holds exactly its documents. Missing (older versions): "false".
+		final static String UNSTORED_KEY = "eclipsestore.unstored";
+
+		private final static Map<String, String> UNSTORED = Map.of(UNSTORED_KEY, "true");
+		private final static Map<String, String> STORED   = Map.of(UNSTORED_KEY, "false");
+
 		private static Query queryFor(final long entityId)
 		{
 			return LongField.newExactQuery(ENTITY_ID_FIELD, entityId);
@@ -384,7 +400,42 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		// Set when a rebuild from the entities failed, until a rebuild succeeds: the next open rebuilds the
 		// index whatever its directory holds. The files then hold the last commit, which is what the rebuild
 		// was meant to replace, and with manual commits may even lack changes that were never committed.
+		// Also set when the instance is reloaded in the same run: an open writer or the files may hold changes the
+		// reloaded map does not have. An open writer must not be used while this is set, see discardUnusableWriter.
 		private transient boolean rebuildOnOpen;
+
+		// Whether this instance was registered or loaded before: a load is then a reload in the same run.
+		private transient boolean initialized;
+
+		// Terminal until the instance is loaded again: removed from its map, or its storage shut down. Writes
+		// are then ignored, reads and commits fail. Volatile for the checks of searches that need no monitor.
+		private transient volatile boolean removed ;
+		private transient volatile boolean shutDown;
+
+		// Set after a load until the first open, which rebuilds the index if its last commit is marked unstored.
+		private transient boolean checkUnstoredOnOpen;
+
+		// Changes of the writer's documents, and how many of them the last commit holds. Never reset: a writer
+		// that was discarded or rolled back is only replaced through a rebuild, which counts as changes.
+		private transient long writeCounter   ;
+		private transient long committedWrites;
+
+		// Whether this instance committed changes to an external directory that a storage commit has not
+		// confirmed yet, see onStorageCommit.
+		private transient boolean committedUnstored;
+
+		// The most changes a store saw whose storage commit succeeded; a reload counts as such a store. A store
+		// that saw fewer and commits later overwrites the storage with an older state (storageDiffers).
+		// So may a write that failed with an Error: the map may keep the change without ever storing it. Nothing tells
+		// when the storage has caught up, so the files stay marked unstored until a restart, also if this instance
+		// is reloaded or rebuilt.
+		private transient long    storedWrites  ;
+		private transient boolean storageDiffers;
+
+		// Whether an update or removal failed in this index although the map may have kept it. The files then do
+		// not match the entities, and stay marked unstored until the index was rebuilt from them. A failed add
+		// needs this only for an Error: the map rolls it back after an exception.
+		private transient boolean missedWrite;
 
 		///////////////////////////////////////////////////////////////////////////
 		// constructors //
@@ -424,193 +475,190 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		@Override
 		public void internalAdd(final long entityId, final E entity)
 		{
-			try
-			{
-				synchronized(this.gigaMap)
-				{
-					if(this.ensureWriter())
-					{
-						// the rebuild from the map already indexed this entity (it is in the map by now)
-						return;
-					}
-
-					this.writer.addDocument(this.toDocument(entityId, entity));
-					this.readerStale = true;
-                    this.optCommit();
-				}
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
+			this.write(true, () ->
+				this.writer.addDocument(this.toDocument(entityId, entity))
+			);
 		}
 		
 		@Override
 		public void internalAddAll(final long firstEntityId, final Iterable<? extends E> entities)
 		{
-			try
+			this.write(true, () ->
 			{
-				synchronized(this.gigaMap)
+				final List<Document> documents = new ArrayList<>();
+				try
 				{
-					if(this.ensureWriter())
+					long currentEntityId = firstEntityId;
+					for(final E entity : entities)
 					{
-						// the rebuild from the map already indexed these entities (they are in the map by now)
-						return;
+						documents.add(this.toDocument(currentEntityId++, entity));
 					}
-
-					final List<Document> documents = new ArrayList<>();
-					try
-					{
-						long currentEntityId = firstEntityId;
-						for(final E entity : entities)
-						{
-							documents.add(this.toDocument(currentEntityId++, entity));
-						}
-					}
-					catch(final Throwable t)
-					{
-						// the documents built so far are never indexed, so nothing else would close them
-						for(final Document document : documents)
-						{
-							closeUnindexed(document, t);
-						}
-						throw t;
-					}
-
-					this.writer.addDocuments(documents);
-					this.readerStale = true;
-                    this.optCommit();
 				}
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
+				catch(final Throwable t)
+				{
+					// the documents built so far are never indexed, so nothing else would close them
+					for(final Document document : documents)
+					{
+						closeUnindexed(document, t);
+					}
+					throw t;
+				}
+
+				this.writer.addDocuments(documents);
+			});
 		}
 		
 		@Override
 		public void internalRemove(final long entityId, final E entity)
 		{
-			try
-			{
-				synchronized(this.gigaMap)
-				{
-					this.ensureWriter();
-
-					this.writer.deleteDocuments(queryFor(entityId));
-					this.readerStale = true;
-                    this.optCommit();
-				}
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
+			this.write(false, () ->
+				this.writer.deleteDocuments(queryFor(entityId))
+			);
 		}
-		
+
 		@Override
 		public void internalRemoveAll()
 		{
-			try
-			{
-				synchronized(this.gigaMap)
-				{
-					this.ensureWriter();
+			this.write(false, () ->
+				this.writer.deleteAll()
+			);
+		}
 
-					this.writer.deleteAll();
-					this.readerStale = true;
-                    this.optCommit();
+		/**
+		 * Applies a change of the map to the index. A removed or shut-down index ignores it: the map goes on without
+		 * this index, see {@link #internalDispose(boolean)}.
+		 *
+		 * @param isAdd whether the change only adds entities. If opening the index rebuilt it, they are already
+		 *              indexed, because they are in the map by now. And the map takes them back after an exception.
+		 * @param write the change of the writer's documents
+		 */
+		private void write(final boolean isAdd, final IndexWrite write)
+		{
+			synchronized(this.gigaMap)
+			{
+				if(this.isDetached())
+				{
+					return;
+				}
+				try
+				{
+					if(this.ensureWriter() && isAdd)
+					{
+						return;
+					}
+					write.apply();
+					this.noteWrite();
+					this.optCommit();
+				}
+				catch(final Throwable t)
+				{
+					if(!isAdd || t instanceof Error)
+					{
+						this.missedWrite = true;
+					}
+					if(t instanceof Error)
+					{
+						// the map may keep the change without storing it, also if the index is rebuilt with it
+						this.storageDiffers = true;
+					}
+					throw asUnchecked(t);
 				}
 			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
+		}
+
+		private interface IndexWrite
+		{
+			public void apply() throws IOException;
 		}
 
 		@Override
 		public void internalOnRegistered()
 		{
+			this.initialized = true;
 			this.resolveLocation();
-			// the GigaMap may already hold entities at the moment this index is registered; index them
-			// now so a full-text search sees pre-existing entities, not only those added afterwards.
-			this.internalRebuild(false);
+			try
+			{
+				synchronized(this.gigaMap)
+				{
+					// the GigaMap may already hold entities at the moment this index is registered; index them
+					// now so a full-text search sees pre-existing entities, not only those added afterwards.
+					this.openWriter(true, !this.gigaMap.isEmpty());
+				}
+			}
+			catch(final IOException e)
+			{
+				throw new IORuntimeException(e);
+			}
 		}
 
 		@Override
 		public void internalReindex(final GigaMap<E> parentMap)
 		{
 			// Rebuild the whole index from the current entity state to recover from a stale index (e.g. an
-			// entity mutated directly instead of via update()/apply()). The existing documents are dropped
-			// first; otherwise this is the same batched back-fill as registration.
-			this.internalRebuild(true);
-		}
-
-		private void internalRebuild(final boolean clearFirst)
-		{
-			// Documents are added incrementally (no per-entity commit, no buffering of the whole corpus)
-			// and committed once at the end via optCommit, which honors the manual-commit contract: with
-			// context.autoCommit() == false the back-fill performs no commit, leaving durability to the
-			// user's explicit commit() (the near-real-time reader makes the documents queryable at the
-			// next search, just like internalAdd).
+			// entity mutated directly instead of via update()/apply()).
 			try
 			{
 				synchronized(this.gigaMap)
 				{
-					if(clearFirst)
+					if(this.isDetached())
 					{
-						// Before anything is dropped: a populator that throws for one entity leaves the index as
-						// it was, instead of a discarded writer that every later access rebuilds and fails on.
-						this.gigaMap.iterateIndexed((entityId, entity) ->
-							closeUnindexed(this.toDocument(entityId, entity))
-						);
+						// removed or shut down: the map goes on without this index, see internalDispose
+						return;
 					}
 
-					// this rebuilds from the map anyway, so no rebuild on open is needed, but only once it
-					// has succeeded: a failure below must leave the index checked or rebuilt on the next open
-					final boolean checkFiles = this.checkFilesOnOpen;
-					final boolean rebuild    = this.rebuildOnOpen;
-					this.checkFilesOnOpen = false;
-					this.rebuildOnOpen    = false;
-					try
+					// Before anything is dropped: a populator that throws for one entity leaves the index as
+					// it was, instead of a discarded writer that every later access rebuilds and fails on.
+					this.gigaMap.iterateIndexed((entityId, entity) ->
+						closeUnindexed(this.toDocument(entityId, entity))
+					);
+
+					this.discardUnusableWriter();
+					if(this.writer == null)
 					{
-						this.ensureWriter();
-
-						if(clearFirst)
-						{
-							this.writer.deleteAll();
-							this.readerStale = true;
-						}
-
-						this.gigaMap.iterateIndexed(this::backfillDocument);
-
-						// On a rebuild also commit when the map is empty, so the deleteAll itself is flushed.
-						if(clearFirst || !this.gigaMap.isEmpty())
-						{
-							this.optCommit();
-						}
+						this.openWriter(false, true);
 					}
-					catch(final Throwable t)
+					else
 					{
-						this.checkFilesOnOpen = checkFiles;
-						if(this.writer == null)
-						{
-							// the writer did not open: nothing was changed
-							this.rebuildOnOpen = rebuild;
-						}
-						else
-						{
-							// a partial rebuild must not stay in use, and neither may the last commit
-							this.discardWriter(t);
-							this.rebuildOnOpen = true;
-						}
-						throw t;
+						this.rebuildFromEntities(true);
 					}
 				}
 			}
 			catch(final IOException e)
 			{
 				throw new IORuntimeException(e);
+			}
+		}
+
+		/**
+		 * Replaces the documents of the open writer by those of the map's current entities. They are added
+		 * incrementally (no commit per entity, no buffering of the whole corpus) and committed once at the end,
+		 * unless the context leaves commits to the user. A failure discards the writer: neither a partial rebuild
+		 * nor, if {@code required}, the files of the last commit may be used.
+		 * <p>
+		 * Must be called while holding the {@code this.gigaMap} monitor.
+		 *
+		 * @param required whether the next open must rebuild the index after a failure, whatever its directory
+		 *                 holds; otherwise it only checks for missing files again
+		 */
+		private void rebuildFromEntities(final boolean required) throws IOException
+		{
+			try
+			{
+				this.writer.deleteAll();
+				this.noteWrite();
+				this.gigaMap.iterateIndexed(this::backfillDocument);
+				// also for an empty map, so the deleteAll itself is flushed
+				this.optCommit();
+				this.missedWrite = false;
+			}
+			catch(final Throwable t)
+			{
+				if(required)
+				{
+					this.rebuildOnOpen = true;
+				}
+				this.releaseResources(t);
+				throw t;
 			}
 		}
 
@@ -621,7 +669,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			try
 			{
 				this.writer.addDocument(this.toDocument(entityId, entity));
-				this.readerStale = true;
+				this.noteWrite();
 			}
 			catch(final IOException e)
 			{
@@ -742,21 +790,9 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			final CustomConstraints<? super E> customConstraints
 		)
 		{
-			try
-			{
-				synchronized(this.gigaMap)
-				{
-					this.ensureWriter();
-
-					this.writer.updateDocuments(queryFor(entityId), List.of(this.toDocument(entityId, entity)));
-					this.readerStale = true;
-                    this.optCommit();
-				}
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
+			this.write(false, () ->
+				this.writer.updateDocuments(queryFor(entityId), List.of(this.toDocument(entityId, entity)))
+			);
 		}
 		
 		@Override
@@ -772,20 +808,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			final A      searchResultAcceptor
 		)
 		{
-			if(maxResults <= 0)
-			{
-				return searchResultAcceptor;
-			}
-			
-			try
-			{
-				this.searchHits(queryText, null, maxResults, searchResultAcceptor);
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
-
+			this.searchHits(queryText, null, maxResults, searchResultAcceptor);
 			return searchResultAcceptor;
 		}
 		
@@ -802,24 +825,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			final A     searchResultAcceptor
 		)
 		{
-			// Lucene's IndexSearcher.search(query, numHits) rejects numHits <= 0. A non-positive limit
-			// simply means "no results wanted", which most notably happens for the default-maxResults
-			// overloads on an empty map (defaultMaxResults() derives from gigaMap.size()), so return the
-			// unmodified acceptor instead of throwing - just like the sibling overloads do.
-			if(maxResults <= 0)
-			{
-				return searchResultAcceptor;
-			}
-
-			try
-			{
-				this.searchHits(null, query, maxResults, searchResultAcceptor);
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
-
+			this.searchHits(null, query, maxResults, searchResultAcceptor);
 			return searchResultAcceptor;
 		}
 
@@ -857,36 +863,14 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		public LuceneSearchResult<E> search(final Query query, final int maxResults)
 		{
 			notNull(query);
-			if(maxResults <= 0)
-			{
-				return new LuceneSearchResult.Default<>(X.empty());
-			}
-			try
-			{
-				return this.toSearchResult(this.searchHits(null, query, maxResults, null));
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
+			return this.toSearchResult(this.searchHits(null, query, maxResults, null));
 		}
 
 		@Override
 		public LuceneSearchResult<E> search(final String queryText, final int maxResults)
 		{
 			notNull(queryText);
-			if(maxResults <= 0)
-			{
-				return new LuceneSearchResult.Default<>(X.empty());
-			}
-			try
-			{
-				return this.toSearchResult(this.searchHits(queryText, null, maxResults, null));
-			}
-			catch(final IOException e)
-			{
-				throw new IORuntimeException(e);
-			}
+			return this.toSearchResult(this.searchHits(queryText, null, maxResults, null));
 		}
 
 		// the hits as a result whose entries load their entities from the map when they are asked for them.
@@ -932,13 +916,14 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 
 		/*
 		 * The hits for the index as it is now: the passed ones if the index is still on the reader they were found
-		 * with and no write marked it stale since. Otherwise an id may now stand for an entity that does not match
-		 * the query (changed by set() or update(), or a new one after removeAll()), so the search runs again.
+		 * with and neither a write nor a reload of the index came since. Otherwise an id may now stand for an
+		 * entity that does not match the query (changed by set() or update(), or a new one after removeAll()), so
+		 * the search runs again.
 		 * Must be called while holding the this.gigaMap monitor.
 		 */
 		private Hits currentHits(final Hits hits, final int maxResults) throws IOException
 		{
-			if(this.reader == hits.reader && !this.readerStale)
+			if(this.reader == hits.reader && !this.readerStale && !this.rebuildOnOpen)
 			{
 				return hits;
 			}
@@ -959,6 +944,32 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		}
 
 		/*
+		 * Searches as runSearch does. A limit of 0 or less means that no results are wanted, e.g. the default limit
+		 * of an empty map; Lucene would reject it.
+		 */
+		private Hits searchHits(
+			final String                          queryText           ,
+			final Query                           query               ,
+			final int                             maxResults          ,
+			final SearchResultAcceptor<? super E> searchResultAcceptor
+		)
+		{
+			this.ensureUsable();
+			if(maxResults <= 0)
+			{
+				return new Hits(null, query, new ScoreDoc[0], new long[0]);
+			}
+			try
+			{
+				return this.runSearch(queryText, query, maxResults, searchResultAcceptor);
+			}
+			catch(final IOException e)
+			{
+				throw new IORuntimeException(e);
+			}
+		}
+
+		/*
 		 * Searches the index for the query, given as a text to parse or as a query, reads the entity ids of the
 		 * hits and, if an acceptor is passed, passes the hits to it.
 		 *
@@ -975,7 +986,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		 *
 		 * On a thread that already holds the monitor, the whole search runs under it.
 		 */
-		private Hits searchHits(
+		private Hits runSearch(
 			final String                          queryText           ,
 			final Query                           query               ,
 			final int                             maxResults          ,
@@ -987,6 +998,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			final IndexSearcher searcher;
 			synchronized(this.gigaMap)
 			{
+				this.ensureUsable();
 				this.refreshReaderIfNeeded();
 				parsed   = queryText != null ? this.parse(queryText) : query;
 				searcher = this.searcher;
@@ -1006,6 +1018,8 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			synchronized(this.gigaMap)
 			{
 				this.release(searcher, null);
+				// the index may have been removed or shut down while the search ran without the monitor
+				this.ensureUsable();
 				final Hits current = this.currentHits(hits, maxResults);
 				if(searchResultAcceptor != null)
 				{
@@ -1130,16 +1144,12 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
         {
             synchronized(this.gigaMap)
             {
+                this.ensureUsable();
                 try
                 {
-                    // after a failed rebuild there is nothing valid to commit: rebuild first, or fail
-                    if(this.rebuildOnOpen)
+                    if(this.ensureValid())
                     {
-                        this.ensureWriter();
-                    }
-                    if(this.writer != null)
-                    {
-                        this.internalCommit();
+                        this.commitChanges();
                     }
                 }
                 catch(final IOException e)
@@ -1180,32 +1190,241 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		{
 			synchronized(this.gigaMap)
 			{
-				final Closeable[] closeables = {this.analyzer, this.writer, this.reader, this.directory};
-				for(final Closeable closeable : closeables)
+				Throwable failure = null;
+				if(this.writer != null)
 				{
-					if(closeable != null)
+					try
 					{
-						try
-						{
-							closeable.close();
-						}
-						catch(final IOException e)
-						{
-							throw new IORuntimeException(e);
-						}
+						// Committed through the common path, so that the commit carries the unstored mark. The
+						// writer's own commit on close then has nothing left to commit.
+						this.commitChanges();
+						this.writer.close();
+					}
+					catch(final Throwable t)
+					{
+						// the uncommitted changes are gone, so the files lack them: rebuild on the next open
+						this.rebuildOnOpen = true;
+						failure = t;
 					}
 				}
-				
-				this.analyzer    = null;
-				this.directory   = null;
-				this.writer      = null;
-				this.reader      = null;
-				this.searcher    = null;
-				this.readerStale = false;
+				failure = this.releaseResources(failure);
+				if(failure != null)
+				{
+					throw asUnchecked(failure);
+				}
+			}
+		}
 
-				// A ByteBuffers directory is gone with the close, so the next open must rebuild it. Files
-				// that survive, like MMap ones the writer committed on close, are reused.
-				this.checkFilesOnOpen = true;
+		/**
+		 * Releases the writer, rolling back what it did not commit, and the reader, analyzer and directory that
+		 * belong to it, so that the next operation opens the index anew. All of them are released even if one
+		 * fails.
+		 * <p>
+		 * Must be called while holding the {@code this.gigaMap} monitor.
+		 *
+		 * @param failure the failure so far, or {@code null}
+		 * @return the first failure, with the others as suppressed, or {@code null} if there is none
+		 */
+		private Throwable releaseResources(final Throwable failure)
+		{
+			final IndexWriter     writer    = this.writer   ;
+			final DirectoryReader reader    = this.reader   ;
+			final Analyzer        analyzer  = this.analyzer ;
+			final Directory       directory = this.directory;
+
+			this.writer      = null;
+			this.reader      = null;
+			this.searcher    = null;
+			this.analyzer    = null;
+			this.directory   = null;
+			this.readerStale = false;
+
+			// A ByteBuffers directory is gone now, so the next open must rebuild it. Files that survive are reused.
+			this.checkFilesOnOpen = true;
+
+			// the rollback does nothing if the writer is already closed
+			Throwable result = closeInto(writer == null ? null : writer::rollback, failure);
+			result = closeInto(reader   , result);
+			result = closeInto(analyzer , result);
+			result = closeInto(directory, result);
+			return result;
+		}
+
+		/**
+		 * Closes the passed resource, if any. Its failure becomes the result if there was none yet, otherwise
+		 * it is added to the existing one as suppressed.
+		 */
+		private static Throwable closeInto(final Closeable closeable, final Throwable failure)
+		{
+			if(closeable == null)
+			{
+				return failure;
+			}
+			try
+			{
+				closeable.close();
+			}
+			catch(final Throwable t)
+			{
+				if(failure == null)
+				{
+					return t;
+				}
+				if(t != failure)
+				{
+					failure.addSuppressed(t);
+				}
+			}
+			return failure;
+		}
+
+		private static RuntimeException asUnchecked(final Throwable failure)
+		{
+			if(failure instanceof RuntimeException)
+			{
+				return (RuntimeException)failure;
+			}
+			if(failure instanceof Error)
+			{
+				throw (Error)failure;
+			}
+			if(failure instanceof IOException)
+			{
+				return new IORuntimeException((IOException)failure);
+			}
+			return new RuntimeException(failure);
+		}
+
+		/**
+		 * Called by {@link GigaIndices} when this index leaves its map. A removed index is closed (its changes
+		 * committed as by {@link #close()}) and stays unusable; a failing close leaves it usable and registered.
+		 * On a storage shutdown the writer is rolled back instead: the storage cannot receive these changes any
+		 * more, so the files stay at their last commit. The instance is unusable from the start of the shutdown,
+		 * even if releasing its resources fails.
+		 */
+		@Override
+		public void internalDispose(final boolean removed) throws IOException
+		{
+			synchronized(this.gigaMap)
+			{
+				if(removed)
+				{
+					if(!this.removed)
+					{
+						this.markUnstoredBeforeRemoval();
+						this.close();
+						this.removed = true;
+					}
+					return;
+				}
+
+				this.shutDown = true;
+				final Throwable failure = this.releaseResources(null);
+				if(failure != null)
+				{
+					throw asUnchecked(failure);
+				}
+			}
+		}
+
+		/**
+		 * Closing waits for no thread that needs the monitor: searches outside the monitor are not waited for.
+		 */
+		@Override
+		public boolean internalIsRemovedUnderMonitor()
+		{
+			return true;
+		}
+
+		/**
+		 * A store that began before the removal may commit after it, and then stores the index as registered. The
+		 * files are therefore marked unstored: should the stored map still hold the index after a restart, it is
+		 * rebuilt from the entities. A failure is logged and does not stop the removal.
+		 */
+		private void markUnstoredBeforeRemoval()
+		{
+			if(this.shutDown || !this.keepsFilesAcrossRestarts())
+			{
+				// after a shutdown, an older store that commits last still marks them, see onStorageCommit; the files of
+				// other directories are stored with the map or do not outlive this run
+				return;
+			}
+			// fails e.g. if another writer holds the lock: the files are not this index's to trust any more
+			this.tryCommitUnstoredMark(
+				"Could not mark the files of a removed Lucene index as not stored; if a store of its GigaMap began"
+				+ " before the removal and commits after it, and the storage restarts then, the index may miss"
+				+ " entities. Call GigaMap.reindex() in that case."
+			);
+		}
+
+		private void tryCommitUnstoredMark(final String warning)
+		{
+			try
+			{
+				this.commitUnstoredMark();
+			}
+			catch(final IOException | RuntimeException e)
+			{
+				LOG.warn(warning, e);
+			}
+		}
+
+		/**
+		 * Marks the files of an external directory unstored, together with the pending changes. A closed index is
+		 * marked by a writer of its own instead of being opened, which could rebuild it from the entities first.
+		 * <p>
+		 * Must be called while holding the {@code this.gigaMap} monitor.
+		 */
+		private void commitUnstoredMark() throws IOException
+		{
+			this.discardUnusableWriter();
+			if(this.writer != null)
+			{
+				this.commitMarked(true);
+				return;
+			}
+			if(!this.mayHoldIndexFiles())
+			{
+				return;
+			}
+			final Directory directory = this.createDirectory();
+			try
+			{
+				if(DirectoryReader.indexExists(directory))
+				{
+					try(final IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig()))
+					{
+						writer.setLiveCommitData(UNSTORED.entrySet());
+						writer.commit();
+					}
+					this.committedUnstored = true;
+				}
+			}
+			finally
+			{
+				directory.close();
+			}
+		}
+
+		private boolean isDetached()
+		{
+			return this.removed || this.shutDown;
+		}
+
+		private void ensureUsable()
+		{
+			if(this.removed)
+			{
+				throw new IllegalStateException(
+					"This Lucene index was removed from its GigaMap and cannot be used any more."
+				);
+			}
+			if(this.shutDown)
+			{
+				throw new IllegalStateException(
+					"This Lucene index was shut down with its storage and cannot be used any more; after a restart,"
+					+ " get the index from the loaded GigaMap again."
+				);
 			}
 		}
 
@@ -1225,6 +1444,8 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 				{
 					throw new IllegalStateException("Cannot change the Lucene index location: the GigaMap is not mutable.", e);
 				}
+				// after the wait above, which may release the monitor
+				this.ensureUsable();
 
 				final LuceneContext<E>  current = this.context;
 				if(current.getClass() != LuceneContext.Default.class)
@@ -1284,22 +1505,56 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
          * <p>
          * Must be called while holding the {@code this.gigaMap} monitor.
          *
-         * @return whether opening rebuilt the index from the map's entities, which happens once, for an
-         *         index whose directory holds no index files after a load or close(), or whose last rebuild
-         *         failed; the caller's own entity is then already indexed
+         * @return whether opening rebuilt the index from the map's entities, see {@link #openWriter(boolean, boolean)};
+         *         the caller's own entity is then already indexed
          */
         private boolean ensureWriter() throws IOException
         {
+            this.discardUnusableWriter();
             if(this.writer != null)
             {
                 return false;
             }
+            return this.openWriter(false, false);
+        }
+
+        /**
+         * Makes an open writer, or an index that must be rebuilt, valid before a commit: there is nothing valid to
+         * commit otherwise. An index that is closed and needs no rebuild is not opened.
+         *
+         * @return whether the writer is open
+         */
+        private boolean ensureValid() throws IOException
+        {
+            if(this.rebuildOnOpen || this.writer != null)
+            {
+                this.ensureWriter();
+            }
+            return this.writer != null;
+        }
+
+        /**
+         * Opens the index. Besides on request, it is rebuilt from the map's entities if its directory holds no index
+         * files after a load or close(), if it is marked unstored after a load, or if {@link Default#rebuildOnOpen}
+         * is set.
+         * <p>
+         * Must be called while holding the {@code this.gigaMap} monitor, without an open writer.
+         *
+         * @param registering whether the index is new. It must not append to an index another one left in its
+         *                    directory, whose documents would answer for the entity ids of this map.
+         * @param rebuild     whether to rebuild the index in any case
+         * @return whether the index was rebuilt
+         */
+        private boolean openWriter(final boolean registering, final boolean rebuild) throws IOException
+        {
+            // not only in ensureWriter: a populator called by reindex() may have shut the storage down
+            this.ensureUsable();
 
             final Directory directory = this.createDirectory();
 
             Analyzer          analyzer = null;
+            final IndexWriter indexWriter ;
             final boolean     filesMissing;
-            final IndexWriter indexWriter;
             try
             {
                 analyzer = this.context.analyzerCreator().createAnalyzer();
@@ -1323,7 +1578,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
                     writerConfig.setMergeScheduler(new SerialMergeScheduler());
                 }
                 indexWriter = new IndexWriter(
-                    directory,
+                    registering && !this.usesGraphDirectory() ? new NewIndexDirectory(directory) : directory,
                     writerConfig
                 );
             }
@@ -1331,7 +1586,8 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
             {
                 // e.g. the writer lock is held elsewhere: discard what was created so far instead of
                 // leaking it, and let the caller decide whether to retry.
-                IOUtils.closeWhileHandlingException(analyzer, directory);
+                closeInto(analyzer , t);
+                closeInto(directory, t);
                 throw t;
             }
 
@@ -1339,114 +1595,86 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
             this.analyzer  = analyzer;
             this.writer    = indexWriter;
 
+            // Cleared before the rebuild, which sets it again if it fails: a populator may use this index.
+            final boolean rebuildPending = this.rebuildOnOpen;
+            final boolean unstored       = this.checkUnstoredOnOpen && isMarkedUnstored(indexWriter);
+            this.rebuildOnOpen       = false;
             // only the first open after a load or close() is checked
-            this.checkFilesOnOpen = false;
-            if(this.rebuildOnOpen)
-            {
-                return this.rebuildAfterFailure(indexWriter);
-            }
-            if(!filesMissing || this.gigaMap.isEmpty())
+            this.checkFilesOnOpen    = false;
+            this.checkUnstoredOnOpen = false;
+
+            final boolean required = rebuild || rebuildPending || unstored;
+            if(!required && (!filesMissing || this.gigaMap.isEmpty()))
             {
                 return false;
             }
+            if(!rebuild)
+            {
+                this.logRebuild(rebuildPending, unstored);
+            }
+            this.rebuildFromEntities(required);
+            return true;
+        }
 
-            if(this.context.directoryCreator() instanceof DirectoryCreator.ByteBuffersDirectoryCreator)
+        private void logRebuild(final boolean rebuildPending, final boolean unstored)
+        {
+            if(!rebuildPending && !unstored
+                && this.context.directoryCreator() instanceof DirectoryCreator.ByteBuffersDirectoryCreator
+            )
             {
                 // expected: this directory is never persisted
                 LOG.info(
                     "Rebuilding the in-memory Lucene index of a GigaMap with {} entities from the entities.",
                     this.gigaMap.size()
                 );
+                return;
             }
-            else
-            {
-                LOG.warn(
-                    "Lucene index of a GigaMap with {} entities found no index files in {}; rebuilding it from"
-                    + " the entities.", this.gigaMap.size(), directory
-                );
-            }
-            try
-            {
-                this.gigaMap.iterateIndexed(this::backfillDocument);
-                this.optCommit();
-            }
-            catch(final Throwable t)
-            {
-                // A partial rebuild must not stay in use: discard it and check again on the next open.
-                this.discardWriter(t);
-                this.checkFilesOnOpen = true;
-                throw t;
-            }
-            return true;
-        }
-
-        /**
-         * Rebuilds the just opened index from the map's entities after a failed rebuild, replacing whatever
-         * its directory holds. Clears {@link Default#rebuildOnOpen} only on success.
-         */
-        private boolean rebuildAfterFailure(final IndexWriter indexWriter) throws IOException
-        {
             LOG.warn(
-                "Lucene index of a GigaMap with {} entities is rebuilt from the entities, because its last"
-                + " rebuild failed.", this.gigaMap.size()
+                "Rebuilding the Lucene index of a GigaMap with {} entities in {} from the entities: {}.",
+                this.gigaMap.size(),
+                this.directory,
+                rebuildPending
+                    ? "it was reloaded, its last rebuild failed, or a fatal error closed its writer"
+                    : unstored
+                        ? "it holds changes that were not stored with the map"
+                        : "the directory holds no index files"
             );
-            try
+        }
+
+        private static boolean isMarkedUnstored(final IndexWriter indexWriter)
+        {
+            final Iterable<Map.Entry<String, String>> commitData = indexWriter.getLiveCommitData();
+            if(commitData != null)
             {
-                indexWriter.deleteAll();
-                this.gigaMap.iterateIndexed(this::backfillDocument);
-                // also commit for an empty map, so the deleteAll itself is flushed
-                this.optCommit();
+                for(final Map.Entry<String, String> entry : commitData)
+                {
+                    if(UNSTORED_KEY.equals(entry.getKey()))
+                    {
+                        return "true".equals(entry.getValue());
+                    }
+                }
             }
-            catch(final Throwable t)
-            {
-                // still no valid index: discard this attempt too and rebuild again on the next open
-                this.discardWriter(t);
-                throw t;
-            }
-            this.rebuildOnOpen = false;
-            return true;
+            return false;
         }
 
         /**
-         * Discards the open writer with all its uncommitted changes, and the reader, analyzer and directory
-         * that belong to it, so that the next operation opens the index anew. Failures while discarding are
-         * added to the given one as suppressed.
+         * Discards a writer that must not be used any more, so that the index is rebuilt on the next open: one from
+         * before a reload, or one Lucene closed after a fatal error, e.g. a full disk. The latter never works
+         * again and lost its uncommitted changes.
          * <p>
          * Must be called while holding the {@code this.gigaMap} monitor.
          */
-        private void discardWriter(final Throwable failure)
+        private void discardUnusableWriter()
         {
-            final IndexWriter     writer    = this.writer   ;
-            final DirectoryReader reader    = this.reader   ;
-            final Analyzer        analyzer  = this.analyzer ;
-            final Directory       directory = this.directory;
-
-            this.writer      = null;
-            this.reader      = null;
-            this.searcher    = null;
-            this.analyzer    = null;
-            this.directory   = null;
-            this.readerStale = false;
-
-            if(writer != null)
+            if(this.writer == null || this.writer.isOpen() && !this.rebuildOnOpen)
             {
-                try
-                {
-                    writer.rollback();
-                }
-                catch(final Throwable rollbackFailure)
-                {
-                    failure.addSuppressed(rollbackFailure);
-                }
+                return;
             }
-            try
+            this.rebuildOnOpen = true;
+            final Throwable failure = this.releaseResources(null);
+            if(failure != null)
             {
-                // closes all of them even if one fails, and reports the others as suppressed
-                IOUtils.close(reader, analyzer, directory);
-            }
-            catch(final Throwable closeFailure)
-            {
-                failure.addSuppressed(closeFailure);
+                LOG.warn("Failure while discarding the writer of a Lucene index.", failure);
             }
         }
 
@@ -1504,9 +1732,30 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
             this.readerStale = false;
         }
 
+		// Whether this index trusts its files after a restart, so that they must be marked unstored while the
+		// storage lacks what they hold: not a graph directory, which is stored with the map, nor a ByteBuffers
+		// directory, which is rebuilt on every start.
+		private boolean keepsFilesAcrossRestarts()
+		{
+			return !this.usesGraphDirectory()
+				&& !(this.context.directoryCreator() instanceof DirectoryCreator.ByteBuffersDirectoryCreator)
+			;
+		}
+
 		private boolean usesGraphDirectory()
 		{
 			return this.context.directoryCreator() == null;
+		}
+
+		// False if an MMap location has no directory: opening one there would create it.
+		private boolean mayHoldIndexFiles()
+		{
+			if(!(this.context.directoryCreator() instanceof DirectoryCreator.MMapDirectoryCreator))
+			{
+				return true;
+			}
+			this.resolveLocation();
+			return Files.isDirectory(this.resolvedDirectory);
 		}
 
 		private Directory createDirectory()
@@ -1530,7 +1779,20 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		 */
 		void initializeAfterLoad()
 		{
-			this.checkFilesOnOpen = true;
+			// attached to a map again, also when a reload reuses a removed or shut-down instance
+			this.removed             = false;
+			this.shutDown            = false;
+			this.checkUnstoredOnOpen = true;
+			this.checkFilesOnOpen    = true;
+			if(!this.usesGraphDirectory() && this.initialized)
+			{
+				// Reloaded in the same run. storageDiffers is kept: the map may not have been reloaded with the index,
+				// so it may still be ahead of the storage. The reload counts as a stored change: a store that began
+				// before it and commits later writes a state the rebuilt index does not have, see onStorageCommit.
+				this.storedWrites  = ++this.writeCounter;
+				this.rebuildOnOpen = true;
+			}
+			this.initialized = true;
 			this.resolveLocation();
 		}
 
@@ -1564,20 +1826,200 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
         {
             if(this.context.autoCommit())
             {
-                this.internalCommit();
+                this.commitChanges();
             }
 
 			this.markStateChangeChildren();
         }
 
+        // Counts a change of the writer's documents. Must be called while holding the this.gigaMap monitor.
+        private void noteWrite()
+        {
+            this.writeCounter++;
+            this.readerStale = true;
+        }
+
         /**
-         * Couples the Lucene commit to the {@link GigaMap} store boundary when
+         * Commits the writer's changes, if there are any. For a directory kept across restarts the commit is marked
+         * unstored: only {@link #onStorageCommit(long)}, after a storage commit, marks it stored. Whether there are
+         * changes is decided by {@link #writeCounter}, not by the writer, which also counts a finished background
+         * merge and setting the commit data as changes.
+         * <p>
+         * Must be called while holding the {@code this.gigaMap} monitor, with the writer open.
+         */
+        private void commitChanges() throws IOException
+        {
+            if(!this.keepsFilesAcrossRestarts())
+            {
+                this.internalCommit();
+                this.committedWrites = this.writeCounter;
+            }
+            else if(this.writeCounter != this.committedWrites)
+            {
+                this.commitMarked(true);
+            }
+        }
+
+        /**
+         * Commits the writer with the mark whether the storage lacks what the files hold. Setting the mark counts as
+         * a change, so this commits even without pending documents.
+         * <p>
+         * Must be called while holding the {@code this.gigaMap} monitor, with the writer open.
+         */
+        private void commitMarked(final boolean unstored) throws IOException
+        {
+            this.writer.setLiveCommitData((unstored ? UNSTORED : STORED).entrySet());
+            this.internalCommit();
+            this.committedWrites   = this.writeCounter;
+            this.committedUnstored = unstored;
+        }
+
+        /**
+         * Phase 1 of keeping an external directory consistent with the storage, on every store of the
+         * {@link GigaMap}, under its monitor: commits the pending changes (marked unstored) and lets the storer
+         * mark the commit stored once its storage commit succeeded. A store after a shutdown fails: it would store
+         * a map whose index can no longer follow it.
+         */
+        @Override
+        public void internalPrepareStore(final Storer storer)
+        {
+            synchronized(this.gigaMap)
+            {
+                if(this.removed)
+                {
+                    return;
+                }
+                if(this.shutDown)
+                {
+                    throw new IllegalStateException(
+                        "The GigaMap cannot be stored: its Lucene index was shut down with the storage."
+                    );
+                }
+                if(this.usesGraphDirectory())
+                {
+                    return;
+                }
+                try
+                {
+                    // An index that must be rebuilt is rebuilt first: its files miss changes. If that fails, the
+                    // store fails.
+                    if(this.ensureValid() || this.committedUnstored && this.reopenToMarkStored())
+                    {
+                        this.commitChanges();
+                    }
+                    if(!this.keepsFilesAcrossRestarts())
+                    {
+                        return;
+                    }
+                    if((this.storageDiffers || this.missedWrite) && !this.committedUnstored)
+                    {
+                        // Marking the files failed when the older store committed, or a write failed since the files
+                        // were marked stored: mark them now, or fail this store.
+                        this.commitUnstoredMark();
+                    }
+                    // also without changes: this store may commit after a newer one, see onStorageCommit
+                    final long token = this.writeCounter;
+                    storer.registerCommitListener(() -> this.onStorageCommit(token));
+                }
+                catch(final IOException e)
+                {
+                    throw new IORuntimeException(e);
+                }
+            }
+        }
+
+        /**
+         * Reopens the writer closed after an unstored commit, so that this store can mark that commit stored.
+         * Best effort: if the index cannot be opened, its files stay marked unstored, which costs a rebuild after
+         * a restart, not the store.
+         */
+        private boolean reopenToMarkStored()
+        {
+            try
+            {
+                this.ensureWriter();
+                return true;
+            }
+            catch(final IOException | RuntimeException e)
+            {
+                LOG.warn(
+                    "Could not reopen the Lucene index of a GigaMap to mark it stored; it is rebuilt from the"
+                    + " entities after the next restart.", e
+                );
+                return false;
+            }
+        }
+
+        /**
+         * Phase 2: called after the storage commit of a store whose phase 1 saw {@code token} changes. Marks the
+         * last commit stored if it still holds exactly these changes: the index is usable, its writer is open, no
+         * change came since, and all of them are committed. Otherwise the files stay marked unstored, which costs
+         * a rebuild after a restart. If a newer store committed before this one, the storage is back at this
+         * store's older state, and files already marked stored are marked unstored again, also after a shutdown
+         * released the index. The same holds if the index was reloaded since this store began. A failure is
+         * logged, not thrown: the store itself succeeded.
+         * <p>
+         * The order of these calls is taken for the order of the storage commits. Two stores that commit at the
+         * same time may be notified in the other order, and a crash between an older store's commit and this call
+         * leaves the files marked stored.
+         */
+        private void onStorageCommit(final long token)
+        {
+            synchronized(this.gigaMap)
+            {
+                if(this.removed && !this.shutDown)
+                {
+                    // the removal marked the files already, but not after a shutdown released the index
+                    return;
+                }
+                if(token < this.storedWrites)
+                {
+                    this.storageDiffers = true;
+                    if(!this.committedUnstored)
+                    {
+                        this.tryCommitUnstoredMark(
+                            "A store of a GigaMap committed after a newer one or after a reload, and its Lucene index"
+                            + " could not be marked as not stored. The next store of the GigaMap tries again; if the"
+                            + " storage restarts before, the index may hold documents of entities the storage does not"
+                            + " have. Call GigaMap.reindex() in that case."
+                        );
+                    }
+                    return;
+                }
+                this.storedWrites = token;
+                if(this.storageDiffers
+                    || this.missedWrite
+                    || this.writer == null
+                    || !this.committedUnstored
+                    || this.writeCounter    != token
+                    || this.committedWrites != token
+                )
+                {
+                    return;
+                }
+                try
+                {
+                    this.commitMarked(false);
+                }
+                catch(final IOException | RuntimeException e)
+                {
+                    // or a later commit, e.g. by close(), would still write the mark
+                    this.writer.setLiveCommitData(UNSTORED.entrySet());
+                    LOG.warn(
+                        "Could not mark the Lucene index of a GigaMap as stored; it is rebuilt from the entities"
+                        + " after the next restart.", e
+                    );
+                }
+            }
+        }
+
+        /**
+         * Couples the Lucene commit of a graph directory to the {@link GigaMap} store boundary when
          * {@link LuceneContext#autoCommit()} is {@code false}: invoked by
          * {@link BinaryHandlerLuceneIndexDefault#store} right before the index is serialized,
-         * it flushes and commits any pending writer changes so the persisted state reflects all
-         * mutations up to this {@code store()} exactly. For a graph directory this populates the
-         * {@link Default#fileEntries} map before it is read for serialization; for an external
-         * directory it syncs the on-disk index at the store boundary.
+         * it flushes and commits any pending writer changes, which populates the
+         * {@link Default#fileEntries} map before it is read for serialization. An external directory is
+         * committed earlier, in {@link #internalPrepareStore(Storer)}.
          * <p>
          * No-op when {@code autoCommit()} is {@code true} (the eager commits already ran), when
          * the writer has not been initialized yet, or when there are no uncommitted changes.
@@ -1590,17 +2032,13 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
         {
             synchronized(this.gigaMap)
             {
-                if(this.context.autoCommit())
+                if(this.isDetached() || !this.usesGraphDirectory() || this.context.autoCommit())
                 {
                     return;
                 }
                 try
                 {
-                    if(this.rebuildOnOpen)
-                    {
-                        this.ensureWriter();
-                    }
-                    if(this.writer != null && this.writer.hasUncommittedChanges())
+                    if(this.ensureValid() && this.writer.hasUncommittedChanges())
                     {
                         this.internalCommit();
                     }
@@ -1617,6 +2055,44 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
             this.writer.flush();
             this.writer.commit();
         }
+
+
+		/**
+		 * The directory of a new index. Its writer fails if the directory already holds an index with documents. That
+		 * is checked under the write lock the writer keeps, so no other writer comes in between, and before the writer
+		 * does anything else: opening it deletes older commits and files no commit references.
+		 */
+		private static final class NewIndexDirectory extends FilterDirectory
+		{
+			NewIndexDirectory(final Directory directory)
+			{
+				super(directory);
+			}
+
+			@Override
+			public Lock obtainLock(final String name) throws IOException
+			{
+				final Lock lock = super.obtainLock(name);
+				try
+				{
+					if(DirectoryReader.indexExists(this.in)
+						&& SegmentInfos.readLatestCommit(this.in).totalMaxDoc() > 0
+					)
+					{
+						throw new IllegalStateException(
+							"The directory " + this.in + " already holds a Lucene index with documents. Delete it, or"
+							+ " register the index on another location."
+						);
+					}
+				}
+				catch(final Throwable t)
+				{
+					closeInto(lock, t);
+					throw t;
+				}
+				return lock;
+			}
+		}
 
 
 		/**
