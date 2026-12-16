@@ -196,10 +196,17 @@ final class LuceneLifecycleFixtures
 		// documents still populated before the failing one; negative while disarmed
 		static final AtomicInteger CALLS_BEFORE_FAILURE = new AtomicInteger(-1);
 		static final AtomicBoolean ALWAYS_FAIL          = new AtomicBoolean();
+		static final AtomicBoolean FAIL_WITH_ERROR      = new AtomicBoolean();
 
 		static void failAfter(final int calls)
 		{
 			CALLS_BEFORE_FAILURE.set(calls);
+		}
+
+		/** The next document fails with an Error instead of an exception. */
+		static void failWithError()
+		{
+			FAIL_WITH_ERROR.set(true);
 		}
 
 		static void failAlways()
@@ -212,12 +219,17 @@ final class LuceneLifecycleFixtures
 			CALLS.set(0);
 			CALLS_BEFORE_FAILURE.set(-1);
 			ALWAYS_FAIL.set(false);
+			FAIL_WITH_ERROR.set(false);
 		}
 
 		@Override
 		public void populate(final Document document, final Doc entity)
 		{
 			CALLS.incrementAndGet();
+			if(FAIL_WITH_ERROR.getAndSet(false))
+			{
+				throw new AssertionError(FAILURE);
+			}
 			if(ALWAYS_FAIL.get() || CALLS_BEFORE_FAILURE.get() >= 0 && CALLS_BEFORE_FAILURE.getAndDecrement() == 0)
 			{
 				throw new IllegalStateException(FAILURE);

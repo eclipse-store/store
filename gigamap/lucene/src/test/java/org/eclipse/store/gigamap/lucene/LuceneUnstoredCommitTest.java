@@ -556,6 +556,34 @@ class LuceneUnstoredCommitTest
 		});
 	}
 
+	/** The map does not store an entity whose update failed with an Error, but a rebuild reads it from memory. */
+	@Test
+	void updateFailedWithAnErrorKeepsTheFilesUnstoredEvenAfterAReindex() throws Exception
+	{
+		final long id;
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			manager.setRoot(map);
+			id = map.add(new Doc("alpha"));
+			manager.storeRoot();
+
+			CountingPopulator.failWithError();
+			assertFailsWith(CountingPopulator.FAILURE, () -> map.update(id, doc -> doc.text = "beta"));
+			map.reindex();
+			map.store();
+			assertEquals("true", unstoredMark(this.luceneDir()));
+		}
+
+		this.withStorage(map ->
+		{
+			final String stored = map.get(id).text;
+			assertEquals(List.of(stored), texts(lucene(map).query("text:alpha OR text:beta")));
+			assertEquals(List.of(stored), texts(lucene(map).query("text:" + stored)), "found by what the storage holds");
+		});
+	}
+
 	@Test
 	void failedAddIsRolledBackAndDoesNotPreventTheMark() throws Exception
 	{

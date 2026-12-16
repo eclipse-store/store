@@ -426,11 +426,12 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		private transient boolean committedUnstored;
 
 		// The most changes a store saw whose storage commit succeeded; a reload counts as such a store. A store
-		// that saw fewer and commits later overwrites the storage with an older state (staleStore). Nothing tells
+		// that saw fewer and commits later overwrites the storage with an older state (storageDiffers).
+		// So may a write that failed with an Error: the map may keep the change without ever storing it. Nothing tells
 		// when the storage has caught up, so the files stay marked unstored until a restart, also if this instance
-		// is reloaded.
-		private transient long    storedWrites;
-		private transient boolean staleStore  ;
+		// is reloaded or rebuilt.
+		private transient long    storedWrites  ;
+		private transient boolean storageDiffers;
 
 		// Whether an update or removal failed in this index although the map may have kept it. The files then do
 		// not match the entities, and stay marked unstored until the index was rebuilt from them. A failed add
@@ -555,6 +556,11 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 					if(!isAdd || t instanceof Error)
 					{
 						this.missedWrite = true;
+					}
+					if(t instanceof Error)
+					{
+						// the map may keep the change without storing it, also if the index is rebuilt with it
+						this.storageDiffers = true;
 					}
 					throw asUnchecked(t);
 				}
@@ -1812,7 +1818,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			this.checkFilesOnOpen    = true;
 			if(!this.usesGraphDirectory() && this.opened)
 			{
-				// Reloaded in the same run. staleStore is kept: the map may not have been reloaded with the index,
+				// Reloaded in the same run. storageDiffers is kept: the map may not have been reloaded with the index,
 				// so it may still be ahead of the storage. The reload counts as a stored change: a store that began
 				// before it and commits later writes a state the rebuilt index does not have, see onStorageCommit.
 				this.storedWrites  = ++this.writeCounter;
@@ -1936,7 +1942,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
                     {
                         return;
                     }
-                    if((this.staleStore || this.missedWrite) && !this.committedUnstored)
+                    if((this.storageDiffers || this.missedWrite) && !this.committedUnstored)
                     {
                         // Marking the files failed when the older store committed, or a write failed since the files
                         // were marked stored: mark them now, or fail this store.
@@ -1999,7 +2005,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
                 }
                 if(token < this.storedWrites)
                 {
-                    this.staleStore = true;
+                    this.storageDiffers = true;
                     if(!this.committedUnstored)
                     {
                         this.tryCommitUnstoredMark(
@@ -2012,7 +2018,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
                     return;
                 }
                 this.storedWrites = token;
-                if(this.staleStore
+                if(this.storageDiffers
                     || this.missedWrite
                     || this.writer == null
                     || !this.committedUnstored
