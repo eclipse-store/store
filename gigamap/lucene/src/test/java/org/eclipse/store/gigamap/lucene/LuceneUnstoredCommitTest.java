@@ -439,6 +439,38 @@ class LuceneUnstoredCommitTest
 	}
 
 	@Test
+	void reloadingALoadedIndexBeforeItsFirstUseRebuildsIt() throws Exception
+	{
+		final long id;
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc> map = GigaMap.New();
+			register(map, DirectoryCreator.MMap(this.luceneDir()), false);
+			manager.setRoot(map);
+			id = map.add(new Doc("alpha"));
+			manager.storeRoot();
+		}
+
+		CountingPopulator.reset();
+		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))
+		{
+			final GigaMap<Doc>     map   = manager.root();
+			final LuceneIndex<Doc> index = lucene(map);
+
+			// stands for an entity the reload changed in the map: the index does not see it
+			map.get(id).text = "beta";
+			Reloader.New(manager.persistenceManager()).reloadFlat(index);
+
+			assertEquals(List.of(), texts(index.query("text:alpha")), "the old document must be gone");
+			assertEquals(List.of("beta"), texts(index.query("text:beta")));
+			assertEquals(1, CountingPopulator.CALLS.get(), "rebuilt once");
+		}
+
+		// beta was never stored
+		this.withStorage(map -> assertEquals(List.of("alpha"), texts(lucene(map).query("text:alpha"))));
+	}
+
+	@Test
 	void storeFromBeforeAReloadLeavesTheFilesUnstored() throws Exception
 	{
 		try(final EmbeddedStorageManager manager = EmbeddedStorage.start(this.storage()))

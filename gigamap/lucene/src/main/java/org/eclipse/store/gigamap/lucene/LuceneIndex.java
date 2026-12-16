@@ -404,8 +404,8 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		// reloaded map does not have. An open writer must not be used while this is set, see discardUnusableWriter.
 		private transient boolean rebuildOnOpen;
 
-		// Whether this instance ever opened its index: a load is then a reload in the same run, also after close().
-		private transient boolean opened;
+		// Whether this instance was registered or loaded before: a load is then a reload in the same run.
+		private transient boolean initialized;
 
 		// Terminal until the instance is loaded again: removed from its map, or its storage shut down. Writes
 		// are then ignored, reads and commits fail. Volatile for the checks of searches that need no monitor.
@@ -574,6 +574,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 		@Override
 		public void internalOnRegistered()
 		{
+			this.initialized = true;
 			this.resolveLocation();
 			try
 			{
@@ -1593,7 +1594,6 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
             this.directory = directory;
             this.analyzer  = analyzer;
             this.writer    = indexWriter;
-            this.opened    = true;
 
             // Cleared before the rebuild, which sets it again if it fails: a populator may use this index.
             final boolean rebuildPending = this.rebuildOnOpen;
@@ -1784,7 +1784,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 			this.shutDown            = false;
 			this.checkUnstoredOnOpen = true;
 			this.checkFilesOnOpen    = true;
-			if(!this.usesGraphDirectory() && this.opened)
+			if(!this.usesGraphDirectory() && this.initialized)
 			{
 				// Reloaded in the same run. storageDiffers is kept: the map may not have been reloaded with the index,
 				// so it may still be ahead of the storage. The reload counts as a stored change: a store that began
@@ -1792,6 +1792,7 @@ public interface LuceneIndex<E> extends IndexGroup<E>, Closeable
 				this.storedWrites  = ++this.writeCounter;
 				this.rebuildOnOpen = true;
 			}
+			this.initialized = true;
 			this.resolveLocation();
 		}
 
