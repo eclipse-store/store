@@ -3354,7 +3354,7 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
             final BuildScoreProvider scoreProvider = pqVectors != null
                 ? BuildScoreProvider.pqBuildScoreProvider(this.jvectorSimilarityFunction(), pqVectors)
                 : BuildScoreProvider.randomAccessScoreProvider(
-                    this.buildVectorValues(vectors), this.jvectorSimilarityFunction()
+                    this.reusableVectorValues(vectors), this.jvectorSimilarityFunction()
                 )
             ;
 
@@ -5304,17 +5304,14 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
          */
         private SearchResult searchInMemoryIndex(final VectorFloat<?> query, final int k, final int rerankK)
         {
+            // jVector 4.0.2 compares each candidate with the query immediately. Exact traversal and
+            // PQ reranking can both overwrite one destination per search, including on repeat visits.
             final SearchScoreProvider exactProvider = DefaultSearchScoreProvider.exact(
                 query,
                 this.jvectorSimilarityFunction(),
-                this.createCachingVectorValues(rerankK)
+                this.reusableVectorValues(new MappedVectorValues(this.vectorFile, this.vectorTypeSupport))
             );
 
-            // The per-query cache behind that provider dedupes repeat visits to the same node, but
-            // traversal still visits well over a thousand DISTINCT nodes per query at the default
-            // beam width, and that count grows with the data set. Each one is a lookup the cache
-            // cannot avoid. Scoring from the codes removes all of them, leaving only the reranked
-            // candidates to be fetched.
             // Non-null and non-empty. The switch publishes the codes already populated - every
             // ordinal is encoded before anything is published - so in practice a store that is
             // present is also filled. The count is checked anyway because an empty one would mean
@@ -5497,7 +5494,9 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
             // One per-query cache of live vectors by global ordinal, shared by every source: the same
             // entity can be reached from several sources' traversals, and each segment reads it
             // through its own local-to-global view below.
-            final RandomAccessVectorValues liveVectors = this.createCachingVectorValues(rerankK);
+            final RandomAccessVectorValues liveVectors = this.nullSafe(
+                new MappedVectorValues.Caching(this.vectorFile, this.vectorTypeSupport, rerankK)
+            );
 
             final List<SearchResult> results = new ArrayList<>();
             final SourceSet          set     = this.acquireSources();
@@ -5741,28 +5740,6 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
                 : Arrays.copyOf(all, resultSize);
 
             return new SearchResult(merged, visitedCount, 0, 0, 0, 0f);
-        }
-
-        /**
-         * Creates caching vector values for search operations.
-         * Wrapped with {@link NullSafeVectorValues} so that deleted nodes
-         * (whose vectors are {@code null}) return a safe placeholder instead
-         * of causing NPE/NaN during JVector graph traversal.
-         * <p>
-         * The result belongs to one query on one thread (see {@link OrdinalVectorCache}).
-         *
-         * @param expectedSize the number of distinct ordinals the cache is sized for up front (capped,
-         *                     see {@link OrdinalVectorCache}); the search beam width, since that many
-         *                     candidates are scored exactly even when traversal is approximate. The
-         *                     cache grows beyond it.
-         */
-        private RandomAccessVectorValues createCachingVectorValues(final int expectedSize)
-        {
-            return new NullSafeVectorValues(
-                new MappedVectorValues.Caching(this.vectorFile, this.vectorTypeSupport, expectedSize),
-                this.configuration.dimension(),
-                this.vectorTypeSupport
-            );
         }
 
         /**
@@ -6778,7 +6755,7 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
             final GenerationVectorValues vectors = new GenerationVectorValues(this.vectorFile, this.vectorTypeSupport);
             vectors.freeze(Map.of());
             final GraphIndexBuilder target = this.newGraphIndexBuilder(
-                BuildScoreProvider.randomAccessScoreProvider(this.buildVectorValues(vectors), this.jvectorSimilarityFunction())
+                BuildScoreProvider.randomAccessScoreProvider(this.reusableVectorValues(vectors), this.jvectorSimilarityFunction())
             );
 
             boolean published = false;
@@ -7659,7 +7636,7 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
             // segments merged, so the owner move below skips it, whatever vector it was merged with.
             final RandomAccessVectorValues vectors = new MappedVectorValues(file, types);
             final GraphIndexBuilder        target  = this.newGraphIndexBuilder(
-                BuildScoreProvider.randomAccessScoreProvider(this.buildVectorValues(vectors), this.jvectorSimilarityFunction())
+                BuildScoreProvider.randomAccessScoreProvider(this.reusableVectorValues(vectors), this.jvectorSimilarityFunction())
             );
             long        sequence  = -1L;
             DiskSegment merged    = null;
@@ -8418,7 +8395,7 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
         {
             return new GraphIndexBuilder(
                 BuildScoreProvider.randomAccessScoreProvider(
-                    this.buildVectorValues(frozen.vectorValues()), this.jvectorSimilarityFunction()
+                    this.reusableVectorValues(frozen.vectorValues()), this.jvectorSimilarityFunction()
                 ),
                 this.configuration.dimension(),
                 frozen.graph(),
@@ -9460,9 +9437,9 @@ public interface VectorIndex<E> extends GigaIndex<E>, Closeable
         }
 
         /**
-         * Gives construction scoring a reusable, thread-confined destination for mapped reads.
+         * Gives each search or construction worker its own destination for mapped reads.
          */
-        private RandomAccessVectorValues buildVectorValues(final RandomAccessVectorValues vectors)
+        private RandomAccessVectorValues reusableVectorValues(final RandomAccessVectorValues vectors)
         {
             return new ReusableVectorValues(this.nullSafe(vectors), this.vectorTypeSupport);
         }

@@ -16,6 +16,7 @@ package org.eclipse.store.gigamap.jvector;
 
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.MemorySegmentVectorProvider;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
@@ -76,6 +77,50 @@ class ReusableVectorValuesTest
             assertTrue(values.isValueShared());
             assertNotSame(first, values.copy().getVector(0));
             assertArrayEquals(new float[]{1f, 0f}, file.read(0));
+        }
+    }
+
+    @Test
+    void exactSearchConsumesEachCandidateBeforeTheNextReadIncludingHoles()
+    {
+        try(final VectorFile file = this.open())
+        {
+            final var mapped = new MappedVectorValues(file, TYPES)
+            {
+                @Override
+                public VectorFloat<?> getVector(final int ordinal)
+                {
+                    throw new AssertionError("unexpected allocating read of ordinal " + ordinal);
+                }
+            };
+            final var scratch = this.values(mapped);
+            final var cached  = new NullSafeVectorValues(new MappedVectorValues.Caching(file, TYPES, 4), 2, TYPES);
+            final var query   = TYPES.createFloatVector(new float[]{-2f, 3f});
+            for(final var similarity : VectorSimilarityFunction.values())
+            {
+                final var expected = DefaultSearchScoreProvider.exact(query, similarity, cached).exactScoreFunction();
+                final var actual   = DefaultSearchScoreProvider.exact(query, similarity, scratch).exactScoreFunction();
+                for(final int ordinal : new int[]{0, 1, 2, 1, 0, 2})
+                {
+                    assertEquals(expected.similarityTo(ordinal), actual.similarityTo(ordinal));
+                }
+            }
+        }
+    }
+
+    @Test
+    void missingCandidateOverwritesOnlyTheRequestedRange()
+    {
+        try(final VectorFile file = this.open())
+        {
+            final var values = this.values(new MappedVectorValues(file, TYPES));
+            final var target = TYPES.createFloatVector(new float[]{9f, 9f, 9f, 9f});
+            values.getVectorInto(0, target, 1);
+            values.getVectorInto(2, target, 1);
+            assertEquals(9f, target.get(0));
+            assertEquals(1e-6f, target.get(1));
+            assertEquals(1e-6f, target.get(2));
+            assertEquals(9f, target.get(3));
         }
     }
 

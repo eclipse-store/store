@@ -19,14 +19,15 @@ import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 /**
- * A graph builder's vector source with one reusable destination per copy. The delegate must handle holes,
+ * A vector source with one reusable destination per query or build worker. The delegate must handle holes,
  * for example through {@link NullSafeVectorValues}.
  * <p>
- * Exact construction scores read a vector for every comparison. Copying into this destination avoids allocating
+ * Exact scoring reads a vector for every comparison. Copying into this destination avoids allocating
  * a dimension-sized array each time a mapped vector is read. Declaring the value shared is essential: jVector
  * then gives each build worker two independent copies, keeping the left operand stable while reading the right
- * operand during diversity scoring. Give the root instance to the score provider as a prototype. Read only
- * through {@link #threadLocalSupplier()} copies, and use each returned vector before the next read from its copy.
+ * operand during diversity scoring. Construction uses the root as a prototype for {@link #threadLocalSupplier()}
+ * copies. A single-threaded search uses its own instance directly. In both cases the caller must consume each
+ * vector before reading the next one from the same instance.
  */
 final class ReusableVectorValues implements RandomAccessVectorValues
 {

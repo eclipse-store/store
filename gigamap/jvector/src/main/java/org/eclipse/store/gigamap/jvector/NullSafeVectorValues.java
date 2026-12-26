@@ -134,11 +134,14 @@ class NullSafeVectorValues implements RandomAccessVectorValues
         final int            offset
     )
     {
-        // Straight into the destination where the mapping allows it, through the placeholder otherwise.
-        if(this.delegate instanceof final MappedVectorValues mapped
-            && destination instanceof final FloatArray array
-            && mapped.readInto(ordinal, array.array(), offset))
+        if(this.delegate instanceof final MappedVectorValues mapped && destination instanceof final FloatArray array)
         {
+            final float[] target = array.array();
+            if(!mapped.readInto(ordinal, target, offset))
+            {
+                // A hole must overwrite the previous candidate without a second, allocating read.
+                Arrays.fill(target, offset, offset + this.dimension, PLACEHOLDER_COMPONENT);
+            }
             return;
         }
         final VectorFloat<?> vector = this.getVector(ordinal);

@@ -68,9 +68,9 @@ Both modes use the same vector file. The flag matters in two places only:
 | `VectorIndices` (+`Default`) | Named registry, `IndexGroup` of the map; persisted by `BinaryHandlerVectorIndicesDefault`. |
 | `VectorIndex` (+`Internal`, `Default`) | Per-index orchestrator. `Default` also implements `BackgroundTaskManager.Callback`, `TrainingVectorProvider` and `DiskIndexManager.IndexStateProvider`. |
 | `VectorFile` (+`Default`) | Memory-mapped vectors, one slot per ordinal, seqlock readers, epochs, crash recovery (section 3.1). |
-| `MappedVectorValues` (+`Caching`) | `RandomAccessVectorValues` over the vector file; `Caching` keeps a per-query `OrdinalVectorCache`. |
+| `MappedVectorValues` (+`Caching`) | `RandomAccessVectorValues` over the vector file; `Caching` shares an `OrdinalVectorCache` across the sources of one on-disk search. |
 | `GenerationVectorValues` | Score source of a live builder; after a freeze it keeps the freeze-time vectors of its nodes (copy-on-write). |
-| `ReusableVectorValues` | Build-scoped scratch over a null-safe vector source. jVector gives each worker independent operand copies; mapped reads fill their destinations without allocating a vector per comparison. Search caches and retained vectors do not use it. |
+| `ReusableVectorValues` | Scratch over a null-safe vector source. Each in-memory search has one destination. Construction workers get independent operand copies. Retained vectors need their own storage. |
 | `NullSafeVectorValues` | Returns a placeholder vector (`PLACEHOLDER_COMPONENT = 1e-6f` per component) for an absent ordinal, so traversal never meets `null`. |
 | `SegmentVectorValues` | Maps a segment's dense local ordinals to global ordinals for scoring. |
 | `DiskIndexManager` (+`Default`) | Manifest commit, segment write and load, retirement of a rejected manifest. |
@@ -409,7 +409,7 @@ live graph: holds liveLease (liveSlot)
    - `ensureIndexInitialized()`, before any lock;
    - `awaitNoPendingExclusive()`: while a writer waits for the write lock under the monitor (`exclusiveWaiters`) or a group-wide exclusive operation is pending, a new search holds back for up to 100 ms (`EXCLUSIVE_GATE_MAX_NANOS`);
    - `builderLock.readLock()`.
-3. **In-memory** (`searchInMemoryIndex`): one jVector search over the live graph with `view.liveNodes()` as accept bits. Scoring is exact over `NullSafeVectorValues(MappedVectorValues.Caching)`, or PQ traversal with exact rerank if `inMemoryPqVectors` is active.
+3. **In-memory** (`searchInMemoryIndex`): one jVector search over the live graph with `view.liveNodes()` as accept bits. Exact scoring and the exact rerank after PQ traversal reuse a single candidate vector. On a jVector upgrade, verify that `DefaultSearchScoreProvider.exact` still consumes it synchronously.
 4. **On-disk** (`searchSources`): acquire the `SourceSet`, then search every source with `rerankK = max(k, minSearchBeamWidth)` candidates:
    - Each segment (`searchSegment`): accept bits = `owners.owner(l2g[local]) == segment.slot()`. The score provider is chosen by `diskScoreProvider` (5.4).
    - Each frozen generation and the live graph (`searchHeapGraph`): accept bits = not deleted and `owners.owner(ordinal) == slot`, exact scoring from the vector file.
